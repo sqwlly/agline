@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.2.8';
+const VERSION = '0.2.9';
 
 const HOME = os.homedir();
 const CONFIG_DIR = path.join(HOME, '.config', 'agline');
@@ -26,11 +26,15 @@ const DEFAULTS = {
   maxWidth: null,
   contextWarning: 70,
   contextCritical: 85,
+  burnWindowMs: 2500,
   showEta: true,
   showBurnRate: true,
   showQuota: true,
   showSecondaryQuota: true,
   showGit: true,
+  showEffort: true,
+  showContextTokens: true,
+  showMode: true,
 };
 
 // ---------- ANSI (hand-rolled, NO_COLOR aware) ----------
@@ -44,6 +48,23 @@ const gray = (t) => esc(90, t);
 // or inject terminal escape sequences.
 function sanitize(s) {
   return String(s).replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
+}
+
+// Extract a compact effort tag ("H", "M", "L", "MAX", "MIN") from model.effort.
+function fmtEffort(model) {
+  const raw = typeof model?.effort === 'string' ? model.effort.trim().toLowerCase() : '';
+  if (!raw) return null;
+  const map = { high: 'H', medium: 'M', low: 'L', max: 'MAX', min: 'MIN' };
+  return map[raw] || sanitize(raw.toUpperCase());
+}
+
+// Compact token count label (e.g. 82400 -> "82k", 4500 -> "4.5k", 1048576 -> "1M").
+function fmtTokens(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return null;
+  if (n >= 1000000) return `${(n / 1000000).toFixed(1).replace(/\.0$/, '')}M`;
+  if (n >= 10000) return `${Math.round(n / 1000)}k`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  return `${Math.round(n)}`;
 }
 
 // Drop a trailing effort qualifier ("Gemini 4 Argon (High)" -> "Gemini 4
@@ -61,10 +82,19 @@ function stripEffort(name) {
 function vlen(s) {
   const plain = String(s).replace(/\x1b\[[0-9;]*m/g, '');
   let w = 0;
+  let prevWide = false;
   for (const ch of plain) {
     const cp = ch.codePointAt(0);
-    if (cp === 0xfe0f) w += 1; // upgrades the previous base char to width 2
-    else w += cp > 0xffff ? 2 : 1;
+    if (cp === 0xfe0f) {
+      if (!prevWide) w += 1; // upgrades the previous narrow base char to width 2
+      prevWide = false;
+    } else if (cp > 0xffff || cp === 0x26a1) {
+      w += 2;
+      prevWide = true;
+    } else {
+      w += 1;
+      prevWide = false;
+    }
   }
   return w;
 }
@@ -85,7 +115,7 @@ function truncateAnsi(str, max) {
     }
     const cp = str.codePointAt(i);
     const ch = String.fromCodePoint(cp);
-    let w = cp > 0xffff ? 2 : 1;
+    let w = cp > 0xffff || cp === 0x26a1 ? 2 : 1;
     let adv = ch.length;
     if (cp <= 0xffff && str[i + adv] === '\uFE0F') {
       w = 2; // emoji presentation sequence (base + U+FE0F)
@@ -111,7 +141,7 @@ function readJson(file, fallback) {
 function writeJson(file, obj) {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp`;
+    const tmp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(obj));
     fs.renameSync(tmp, file);
   } catch {
@@ -128,6 +158,7 @@ function loadConfig() {
     quotaBarWidth: [1, 100],
     contextWarning: [0, 100],
     contextCritical: [0, 100],
+    burnWindowMs: [0, 120000],
   };
   for (const [k, [lo, hi]] of Object.entries(numeric)) {
     const v = cfg[k];
@@ -139,7 +170,16 @@ function loadConfig() {
     const v = Number(cfg.maxWidth);
     if (Number.isFinite(v) && v > 0) out.maxWidth = v;
   }
-  for (const k of ['showEta', 'showBurnRate', 'showQuota', 'showSecondaryQuota', 'showGit']) {
+  for (const k of [
+    'showEta',
+    'showBurnRate',
+    'showQuota',
+    'showSecondaryQuota',
+    'showGit',
+    'showEffort',
+    'showContextTokens',
+    'showMode',
+  ]) {
     if (typeof cfg[k] === 'boolean') out[k] = cfg[k];
   }
   return out;
@@ -197,18 +237,38 @@ function resolveRef(gitDir, ref) {
   return null;
 }
 
-function gitInfo(dir) {
+function findDotGit(startDir) {
+  if (typeof startDir !== 'string' || !startDir) return null;
+  const tmpRoot = path.resolve(os.tmpdir());
+  let cur = path.resolve(startDir);
+  for (let depth = 0; depth < 32; depth++) {
+    const dotGit = path.join(cur, '.git');
+    try {
+      const st = fs.statSync(dotGit);
+      return { dotGit, rootDir: cur, isDir: st.isDirectory() };
+    } catch {
+      /* keep walking up */
+    }
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur || parent === tmpRoot) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function gitInfo(dir, projectDir) {
   try {
-    const dotGit = path.join(dir, '.git');
+    const found = findDotGit(dir) || (projectDir && projectDir !== dir ? findDotGit(projectDir) : null);
+    if (!found) return null;
+    const { dotGit, rootDir, isDir } = found;
     let gitDir;
-    const st = fs.statSync(dotGit);
-    if (st.isDirectory()) {
+    if (isDir) {
       gitDir = dotGit;
     } else {
       const content = fs.readFileSync(dotGit, 'utf8');
       const m = content.match(/^gitdir:\s*(.+)$/m);
       if (!m) return null;
-      gitDir = path.resolve(dir, m[1].trim());
+      gitDir = path.resolve(rootDir, m[1].trim());
     }
     // Linked worktrees keep per-worktree files (HEAD, index) in gitDir but
     // share refs and packed-refs in the common dir named by `commondir`.
@@ -261,14 +321,36 @@ function gitInfo(dir) {
 }
 
 // ---------- ETA (burn rate) ----------
-const ETA_PUSH_MS = 10000; // at most one sample every 10s
+const ETA_PUSH_MS = 10000; // at most one flat heartbeat sample every 10s
 const ETA_WINDOW_MS = 10 * 60 * 1000; // keep samples from the last 10 minutes
-const ETA_MIN_SPAN_MS = 60000; // need ≥60s of history before estimating
+const ETA_MIN_SPAN_MS = 60000; // need ≥60s of history before estimating ETA
+const RATE_WINDOW_MS = 60000; // max idle age before hiding live tok/s burn rate
+const RATE_BURST_MS = 2500; // instantaneous single-step window (merges only <2.5s sub-steps)
+const RATE_MIN_SPAN_MS = 1000; // merge prior step when the latest tick was a <1s debounce pair
 
 // Pure core: takes the previous samples and returns the ETA plus the updated
 // sample window. No I/O — the wrapper below owns persistence.
-function computeEtaFromSamples(prevSamples, used, limit, now) {
-  if (!(limit > 0) || !(used >= 0)) return { eta: null, samples: prevSamples };
+function computeEtaFromSamples(
+  prevSamples,
+  used,
+  limit,
+  now,
+  agentState,
+  totalOut,
+  burstWindowMs = RATE_BURST_MS
+) {
+  if (!(limit > 0) || !(used >= 0)) return { eta: null, rate: null, samples: prevSamples };
+  const out = typeof totalOut === 'number' && Number.isFinite(totalOut) && totalOut >= 0 ? totalOut : null;
+  const isWorking = typeof agentState === 'string' && agentState !== '' && agentState !== 'idle';
+  const isIdle = agentState === 'idle';
+  const mkSample = (t, u, o, idle) => {
+    const s = o !== null ? { t, used: u, out: o } : { t, used: u };
+    if (idle) s.idle = true;
+    return s;
+  };
+  const stepGrew = (a, b) =>
+    b.used > a.used || (typeof b.out === 'number' && typeof a.out === 'number' && b.out > a.out);
+
   let samples = Array.isArray(prevSamples)
     ? prevSamples.filter(
         (s) => s && typeof s.t === 'number' && Number.isFinite(s.t) && typeof s.used === 'number'
@@ -279,26 +361,119 @@ function computeEtaFromSamples(prevSamples, used, limit, now) {
   if (last && used < 0.7 * last.used) samples = []; // new session / compaction
 
   const cur = samples[samples.length - 1];
-  if (!cur || now - cur.t >= ETA_PUSH_MS) samples = samples.concat({ t: now, used });
-  samples = samples.filter((s) => now - s.t <= ETA_WINDOW_MS);
+  const prev = samples[samples.length - 2];
+  const outGrew = out !== null && typeof cur?.out === 'number' && out > cur.out;
+  if (!cur) {
+    samples = [mkSample(now, used, out, isIdle)];
+  } else if (now > cur.t && (used > cur.used || outGrew)) {
+    samples = samples.concat(mkSample(now, used, out, isIdle));
+  } else if ((isWorking && cur.idle && now > cur.t) || now - cur.t >= RATE_WINDOW_MS) {
+    const next = mkSample(now, used, out ?? cur.out ?? null, isIdle);
+    if (prev && !stepGrew(prev, cur)) {
+      samples = samples.slice(0, -1).concat(next);
+    } else {
+      samples = samples.concat(next);
+    }
+  } else if (isIdle && !cur.idle) {
+    samples = samples.slice(0, -1).concat({ ...cur, idle: true });
+  }
+  samples = samples.filter(
+    (s, i) => now - s.t <= ETA_WINDOW_MS || (i === 0 && samples.length === 2 && samples[1].used === s.used)
+  );
 
   if (samples.length < 2) return { eta: null, rate: null, samples };
-  const first = samples[0];
+
+  // Live burn rate (tok/s): measure recent active token growth within burstWindowMs
+  // without waiting for the 60s ETA history span and without diluting across idle plateaus.
+  // While agentState is active ('working'), include live elapsed time up to `now` so the rate
+  // refreshes dynamically on every statusline tick instead of freezing between steps.
+  let endIdx = samples.length - 1;
+  while (endIdx > 0 && !stepGrew(samples[endIdx - 1], samples[endIdx])) endIdx--;
+  let rate = null;
+  if (
+    endIdx > 0 &&
+    endIdx === samples.length - 1 &&
+    (now - samples[endIdx].t <= RATE_WINDOW_MS || isWorking)
+  ) {
+    const winMs =
+      typeof burstWindowMs === 'number' && Number.isFinite(burstWindowMs) && burstWindowMs >= 0
+        ? burstWindowMs
+        : RATE_BURST_MS;
+    const minSpanMs = Math.min(RATE_MIN_SPAN_MS, winMs);
+    let startIdx = endIdx;
+    while (
+      startIdx > 0 &&
+      stepGrew(samples[startIdx - 1], samples[startIdx]) &&
+      (startIdx === endIdx ||
+        samples[endIdx].t - samples[startIdx - 1].t <= winMs ||
+        samples[endIdx].t - samples[startIdx].t < minSpanMs)
+    ) {
+      startIdx--;
+    }
+    const dIn = samples[endIdx].used - samples[startIdx].used;
+    const dOut =
+      typeof samples[endIdx].out === 'number' && typeof samples[startIdx].out === 'number'
+        ? samples[endIdx].out - samples[startIdx].out
+        : 0;
+    const burstUsed = Math.max(dIn, dOut);
+    const burstMs =
+      isWorking && now > samples[endIdx].t
+        ? now - samples[startIdx].t
+        : samples[endIdx].t - samples[startIdx].t;
+    if (burstUsed > 0 && burstMs > 0) {
+      rate = (burstUsed / Math.max(burstMs, 1000)) * 60000; // tokens per minute
+    }
+  }
+
+  const first = samples.find((s) => now - s.t <= ETA_WINDOW_MS) || samples[0];
   const lastS = samples[samples.length - 1];
   const dtMin = (lastS.t - first.t) / 60000;
   const dUsed = lastS.used - first.used;
-  if (lastS.t - first.t < ETA_MIN_SPAN_MS || dUsed <= 0) return { eta: null, rate: null, samples };
-  const rate = dUsed / dtMin; // tokens per minute
+  if (lastS.t - first.t < ETA_MIN_SPAN_MS || dUsed <= 0) return { eta: null, rate, samples };
+  const etaRate = dUsed / dtMin; // tokens per minute over the 10m window
   const remaining = limit - used;
-  const eta = remaining > 0 ? fmtEta(remaining / rate) : null;
+  const eta = remaining > 0 ? fmtEta(remaining / etaRate) : null;
   return { eta, rate, samples };
 }
 
-function computeBurn(used, limit) {
+function computeBurn(used, limit, sessionId, agentState, totalOut, burstWindowMs) {
   const state = readJson(BURN_PATH, {});
-  const prevSamples = Array.isArray(state.samples) ? state.samples : [];
-  const { eta, rate, samples } = computeEtaFromSamples(prevSamples, used, limit, Date.now());
-  if (JSON.stringify(samples) !== JSON.stringify(prevSamples)) writeJson(BURN_PATH, { samples });
+  const sid = typeof sessionId === 'string' && sessionId ? sessionId : null;
+  const prevSamples = sid
+    ? Array.isArray(state.sessions?.[sid])
+      ? state.sessions[sid]
+      : []
+    : Array.isArray(state.samples)
+      ? state.samples
+      : [];
+  const { eta, rate, samples } = computeEtaFromSamples(
+    prevSamples,
+    used,
+    limit,
+    Date.now(),
+    agentState,
+    totalOut,
+    burstWindowMs
+  );
+  if (JSON.stringify(samples) !== JSON.stringify(prevSamples)) {
+    const latest = readJson(BURN_PATH, state);
+    const nextState = { samples };
+    if (sid) {
+      const baseSessions =
+        latest?.sessions && typeof latest.sessions === 'object'
+          ? { ...latest.sessions }
+          : state.sessions && typeof state.sessions === 'object'
+            ? { ...state.sessions }
+            : {};
+      baseSessions[sid] = samples;
+      const keys = Object.keys(baseSessions);
+      while (keys.length > 20) delete baseSessions[keys.shift()];
+      nextState.sessions = baseSessions;
+    } else if (latest?.sessions && typeof latest.sessions === 'object') {
+      nextState.sessions = latest.sessions;
+    }
+    writeJson(BURN_PATH, nextState);
+  }
   return { eta, rate };
 }
 
@@ -379,6 +554,17 @@ function quotaBlock(q, label, cfg, opts) {
 // buildLine is a pure layout function: everything with side effects or I/O
 // (git, burn-rate sampling) is computed once in render() and passed in via
 // `fx`.
+function fmtMode(p) {
+  const raw = typeof p.cycle_mode === 'string' ? p.cycle_mode.trim().toLowerCase() : '';
+  const map = { 'accept-edits': 'auto-edit', auto: 'auto', yolo: 'auto', plan: 'plan' };
+  const mode = raw && raw !== 'default' && raw !== 'normal' ? map[raw] || sanitize(raw) : null;
+  const art =
+    typeof p.artifact_count === 'number' && Number.isFinite(p.artifact_count) && p.artifact_count > 0
+      ? `art:${Math.round(p.artifact_count)}`
+      : null;
+  return { mode, art };
+}
+
 function buildLine(p, cfg, opts, fx) {
   const segs = [];
   const active = typeof p.agent_state === 'string' && p.agent_state !== '' && p.agent_state !== 'idle';
@@ -387,7 +573,8 @@ function buildLine(p, cfg, opts, fx) {
     segs.push(esc(93, frames[Math.floor(Date.now() / 150) % 4]));
   }
 
-  segs.push(esc('1;96', `[${fx.modelName}]`));
+  const effortSuffix = cfg.showEffort && !opts.dropExtras && fx.effort ? ` · ${fx.effort}` : '';
+  segs.push(esc('1;96', `[${fx.modelName}${effortSuffix}]`));
 
   let wsSeg = esc('1;97', fx.wsBase);
   if (fx.gi) {
@@ -395,13 +582,20 @@ function buildLine(p, cfg, opts, fx) {
     wsSeg += ` ${esc(35, `git:(${branch}${fx.gi.dirty ? esc(93, '*') : ''})`)}`;
     if (fx.gi.diverged) wsSeg += ` ${esc(35, '[⇅]')}`;
   }
+  if (cfg.showMode && !opts.dropExtras) {
+    if (fx.mode) wsSeg += ` ${esc(33, `[${fx.mode}]`)}`;
+    if (fx.art) wsSeg += ` ${dim(fx.art)}`;
+  }
   segs.push(wsSeg);
 
   const ctxCode = fx.pct >= cfg.contextCritical ? 31 : fx.pct >= cfg.contextWarning ? 33 : 32;
   const cb = bar(fx.pct, cfg.barWidth);
-  segs.push(
-    `${dim('Context')} ${esc(ctxCode, cb.filled)}${dim(cb.empty)} ${esc(`1;${ctxCode}`, `${fx.pctLabel}%`)}`
-  );
+  let ctxSeg = `${dim('Context')} ${esc(ctxCode, cb.filled)}${dim(cb.empty)} ${esc(`1;${ctxCode}`, `${fx.pctLabel}%`)}`;
+  if (cfg.showContextTokens && !opts.dropExtras && fx.tokLabel) {
+    const cacheNote = fx.cachePct !== null && fx.cachePct > 0 ? ` · ⚡${fx.cachePct}%` : '';
+    ctxSeg += ` ${dim(`(${fx.tokLabel}${cacheNote})`)}`;
+  }
+  segs.push(ctxSeg);
 
   if (cfg.showEta && !opts.dropEta && fx.eta) segs.push(dim(`ETA ${fx.eta}`));
   if (cfg.showBurnRate && !opts.dropRate && fx.rate) segs.push(dim(`${fmtRate(fx.rate)} tok/s`));
@@ -461,11 +655,25 @@ function render(p) {
 
   const limit = numOrNull(cw.context_window_size) ?? 0;
   let used = numOrNull(cw.estimated_tokens_used);
+  if (used === null) {
+    const totalIn = numOrNull(cw.total_input_tokens);
+    if (totalIn !== null && totalIn > 0) used = totalIn;
+  }
   if (used === null) used = numOrNull(cw.current_usage);
   if (used === null && cw.current_usage && typeof cw.current_usage === 'object') {
     let sum = 0;
     let found = false;
-    for (const k of ['input', 'output', 'input_tokens', 'output_tokens']) {
+    for (const k of [
+      'input',
+      'output',
+      'input_tokens',
+      'output_tokens',
+      'cache_creation_input_tokens',
+      'cache_read_input_tokens',
+      'cached_tokens',
+      'cache_read_tokens',
+      'cache_write_tokens',
+    ]) {
       const v = numOrNull(cw.current_usage[k]);
       if (v !== null) {
         sum += v;
@@ -476,27 +684,83 @@ function render(p) {
   }
   if (used === null) used = (pct / 100) * limit;
 
-  const burn = cfg.showEta || cfg.showBurnRate ? computeBurn(used, limit) : { eta: null, rate: null };
+  const sessionId = p.session_id || p.conversation_id || null;
+  const totalOut = numOrNull(cw.total_output_tokens);
+  const burn =
+    cfg.showEta || cfg.showBurnRate
+      ? computeBurn(used, limit, sessionId, p.agent_state, totalOut, cfg.burnWindowMs)
+      : { eta: null, rate: null };
+
+  const hasLiveTokens =
+    numOrNull(cw.total_input_tokens) !== null ||
+    (cw.current_usage && typeof cw.current_usage === 'object');
+  let cachePct = null;
+  if (cw.current_usage && typeof cw.current_usage === 'object') {
+    const cacheRead =
+      numOrNull(cw.current_usage.cache_read_input_tokens) ??
+      numOrNull(cw.current_usage.cached_tokens) ??
+      numOrNull(cw.current_usage.cache_read_tokens) ??
+      0;
+    const rawIn =
+      (numOrNull(cw.current_usage.input_tokens) ?? numOrNull(cw.current_usage.input) ?? 0) +
+      (numOrNull(cw.current_usage.cache_creation_input_tokens) ?? 0) +
+      cacheRead;
+    if (cacheRead > 0 && rawIn > 0) {
+      cachePct = Math.round((cacheRead / rawIn) * 100);
+    }
+  }
+  const { mode, art } = fmtMode(p);
   const fx = {
     modelName,
+    effort: fmtEffort(p.model),
     wsBase,
-    gi: cfg.showGit ? gitInfo(ws) : null,
+    gi: cfg.showGit ? gitInfo(ws, p.workspace?.project_dir) : null,
+    mode,
+    art,
     pct,
     pctLabel,
+    tokLabel: hasLiveTokens && used > 0 ? fmtTokens(used) : null,
+    cachePct,
     eta: cfg.showEta ? burn.eta : null,
     rate: cfg.showBurnRate ? burn.rate : null,
   };
 
   const tw = Number(cfg.maxWidth ?? p.terminal_width);
   const effW = Math.max(40, (Number.isFinite(tw) && tw > 0 ? tw : 80) - 2);
-  const attempts = [
-    {},
-    { dropRate: true },
-    { dropRate: true, dropSecondary: true },
-    { dropRate: true, dropSecondary: true, dropEta: true },
-    { dropRate: true, dropSecondary: true, dropEta: true, dropWeekly: true },
-    { dropRate: true, dropSecondary: true, dropEta: true, dropWeekly: true, dropCountdowns: true },
-  ];
+  const active = typeof p.agent_state === 'string' && p.agent_state !== '' && p.agent_state !== 'idle';
+  const attempts = active
+    ? [
+        {},
+        { dropExtras: true },
+        { dropExtras: true, dropSecondary: true },
+        { dropExtras: true, dropRate: true, dropSecondary: true },
+        { dropExtras: true, dropRate: true, dropSecondary: true, dropEta: true },
+        { dropExtras: true, dropRate: true, dropSecondary: true, dropEta: true, dropWeekly: true },
+        {
+          dropExtras: true,
+          dropRate: true,
+          dropSecondary: true,
+          dropEta: true,
+          dropWeekly: true,
+          dropCountdowns: true,
+        },
+      ]
+    : [
+        {},
+        { dropExtras: true },
+        { dropExtras: true, dropRate: true },
+        { dropExtras: true, dropRate: true, dropSecondary: true },
+        { dropExtras: true, dropRate: true, dropSecondary: true, dropEta: true },
+        { dropExtras: true, dropRate: true, dropSecondary: true, dropEta: true, dropWeekly: true },
+        {
+          dropExtras: true,
+          dropRate: true,
+          dropSecondary: true,
+          dropEta: true,
+          dropWeekly: true,
+          dropCountdowns: true,
+        },
+      ];
   let line = '';
   for (const opts of attempts) {
     line = buildLine(p, cfg, opts, fx);
@@ -998,6 +1262,7 @@ function validateConfig(cfg) {
     quotaBarWidth: [1, 100],
     contextWarning: [0, 100],
     contextCritical: [0, 100],
+    burnWindowMs: [0, 120000],
   };
   for (const [k, [lo, hi]] of Object.entries(numeric)) {
     const v = cfg[k];
@@ -1009,7 +1274,16 @@ function validateConfig(cfg) {
     const v = Number(cfg.maxWidth);
     if (!(Number.isFinite(v) && v > 0)) invalid.push('maxWidth (want positive number or null)');
   }
-  for (const k of ['showEta', 'showBurnRate', 'showQuota', 'showSecondaryQuota', 'showGit']) {
+  for (const k of [
+    'showEta',
+    'showBurnRate',
+    'showQuota',
+    'showSecondaryQuota',
+    'showGit',
+    'showEffort',
+    'showContextTokens',
+    'showMode',
+  ]) {
     if (cfg[k] !== undefined && typeof cfg[k] !== 'boolean') invalid.push(`${k} (want boolean)`);
   }
   // showStreak was removed in 0.2.8 — tolerate it in existing configs silently.
@@ -1214,6 +1488,10 @@ export {
   DEFAULTS,
   sanitize,
   stripEffort,
+  fmtEffort,
+  fmtTokens,
+  fmtMode,
+  gitInfo,
   vlen,
   truncateAnsi,
   bar,

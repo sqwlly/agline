@@ -21,6 +21,10 @@ delete process.env.NO_COLOR;
 const {
   sanitize,
   stripEffort,
+  fmtEffort,
+  fmtTokens,
+  fmtMode,
+  gitInfo,
   vlen,
   truncateAnsi,
   bar,
@@ -66,6 +70,8 @@ test('vlen ignores SGR and counts astral/emoji as 2', () => {
   assert.equal(vlen('\x1b[1;31mabc\x1b[0m'), 3);
   assert.equal(vlen('🙂'), 2); // astral plane
   assert.equal(vlen('⚠️'), 2); // base + U+FE0F emoji presentation
+  assert.equal(vlen('⚡'), 2); // default Emoji_Presentation=Yes (U+26A1)
+  assert.equal(vlen('⚡\uFE0F'), 2); // U+26A1 + U+FE0F stays width 2
   assert.equal(vlen('plain'), 5);
   assert.equal(vlen(''), 0);
 });
@@ -230,6 +236,58 @@ test('fmtRate: tok/s with a k suffix for thousands', () => {
   assert.equal(fmtRate(60000), '1.0k');
   assert.equal(fmtRate(600), '10');
   assert.equal(fmtRate(90000 * 60), '90.0k');
+});
+
+test('real-time burn rate: pushes immediately on token growth (<10s), reports rate before 60s, ignores idle plateaus, expires after 60s idle', () => {
+  const limit = 1000000;
+  // 1) Initial sample at t=0
+  let r = computeEtaFromSamples([], 50000, limit, 0);
+  assert.equal(r.samples.length, 1);
+  assert.equal(r.rate, null);
+  assert.equal(r.eta, null);
+
+  // 2) Token growth 4s later (<10s ETA_PUSH_MS and <60s ETA_MIN_SPAN_MS):
+  //    +2400 tokens in 4s = 600 tok/s (36000 tok/min)
+  r = computeEtaFromSamples(r.samples, 52400, limit, 4000);
+  assert.equal(r.samples.length, 2);
+  assert.equal(r.eta, null, 'ETA still waits for 60s span');
+  assert.equal(fmtRate(r.rate), '600', 'live tok/s shown immediately');
+
+  // 3) User is idle for 3 minutes (heartbeats at 52400), then starts a new turn at t=184000
+  r = computeEtaFromSamples(r.samples, 52400, limit, 184000);
+  assert.equal(r.rate, null, 'burn rate hides after >60s of inactivity');
+
+  // 4) 5s after the turn starts (t=189000), +3000 tokens arrive -> 600 tok/s (not diluted by the 3m idle gap)
+  r = computeEtaFromSamples(r.samples, 55400, limit, 189000);
+  assert.equal(fmtRate(r.rate), '600', 'prior idle plateau excluded from burst rate');
+});
+
+test('instantaneous step responsiveness: idle->working start anchor (<60s pause) and no 15s drag across steps', () => {
+  const limit = 1000000;
+  // Turn 1: t=0 -> t=4000 (+2400 tok = 600 tok/s), then turn ends (idle at t=4300)
+  let r = computeEtaFromSamples([], 50000, limit, 0, 'working', 10000);
+  r = computeEtaFromSamples(r.samples, 52400, limit, 4000, 'working', 11000);
+  assert.equal(fmtRate(r.rate), '600');
+  r = computeEtaFromSamples(r.samples, 52400, limit, 4300, 'idle', 11000);
+  assert.equal(fmtRate(r.rate), '600', 'final turn rate stays visible right after turn completes');
+
+  // User reads for 20s (<60s), then submits Turn 2 at t=24300 (idle -> working, tokens unchanged)
+  r = computeEtaFromSamples(r.samples, 52400, limit, 24300, 'working', 11000);
+  assert.equal(r.rate, null, 'stale rate clears when new turn begins after idle pause');
+
+  // 3s into Turn 2 (t=27300), Step 1 finishes (+2400 out tokens in 3s = 800 tok/s, NOT diluted by 20s pause)
+  r = computeEtaFromSamples(r.samples, 53000, limit, 27300, 'working', 13400);
+  assert.equal(fmtRate(r.rate), '800', 'first step of new turn reflects exact 3s step duration');
+
+  // Slow tool/step (+1800 out tokens over 9s = 200 tok/s at t=36300), followed by fast 3s step (+3000 out = 1.0k tok/s at t=39300)
+  r = computeEtaFromSamples(r.samples, 53500, limit, 36300, 'working', 15200);
+  assert.equal(fmtRate(r.rate), '200', 'reflects slow step immediately without dragging prior 800 tok/s');
+  r = computeEtaFromSamples(r.samples, 54000, limit, 39300, 'working', 18200);
+  assert.equal(fmtRate(r.rate), '1.0k', 'jumps immediately to 1.0k tok/s without dragging prior 9s slow step');
+
+  // Sub-second 300ms debounce tick (+400 out at t=39700) merges smoothly with the 3s step (3400 / 3.4s = 1.0k tok/s)
+  r = computeEtaFromSamples(r.samples, 54100, limit, 39700, 'working', 18600);
+  assert.equal(fmtRate(r.rate), '1.0k', 'sub-second debounce pair merges cleanly');
 });
 
 // ---------- full-render goldens ----------
@@ -407,6 +465,188 @@ test('showSecondaryQuota: false hides the other family even on a wide terminal',
   } finally {
     fs.rmSync(path.join(tmpHome, '.config', 'agline', 'config.json'), { force: true });
   }
+});
+
+test('render extracts full token usage (including cache_read_input_tokens / total_input_tokens) for real-time tok/s', () => {
+  const stateDir = path.join(tmpHome, '.config', 'agline');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const now = Date.now();
+  // Step 1 finished 4s ago at 80,000 total tokens (where uncached input+output was 6,000)
+  fs.writeFileSync(
+    path.join(stateDir, 'burn-state.json'),
+    JSON.stringify({
+      samples: [{ t: now - 4000, used: 80000 }],
+    })
+  );
+  // Step 2 finishes now: uncached input_tokens + output_tokens is only 2,400 (< 70% of 6,000),
+  // but total_input_tokens / cache_read_input_tokens reflects full context 82,400 (+2,400 in 4s = 600 tok/s).
+  const line = stripAnsi(
+    render({
+      ...fixedPayload(160),
+      context_window: {
+        total_input_tokens: 82400,
+        total_output_tokens: 132000,
+        context_window_size: 1000000,
+        used_percentage: 8.24,
+        remaining_percentage: 91.76,
+        current_usage: {
+          input_tokens: 1800,
+          output_tokens: 600,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 80000,
+        },
+      },
+    })
+  );
+  assert.ok(line.includes('600 tok/s'), `expected real-time 600 tok/s in:\n${line}`);
+  const saved = JSON.parse(fs.readFileSync(path.join(stateDir, 'burn-state.json'), 'utf8'));
+  assert.equal(saved.samples.length, 2, 'burn-state did not falsely reset on smaller uncached step delta');
+  assert.equal(saved.samples[1].used, 82400);
+});
+
+test('concurrent sessions with different session_id do not clobber burn-state samples', () => {
+  const stateDir = path.join(tmpHome, '.config', 'agline');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const now = Date.now();
+  fs.writeFileSync(
+    path.join(stateDir, 'burn-state.json'),
+    JSON.stringify({
+      samples: [],
+      sessions: {
+        'sess-small': [{ t: now - 4000, used: 60000 }],
+        'sess-large': [{ t: now - 5000, used: 180000 }],
+      },
+    })
+  );
+
+  // Larger session updates to 183,000 (+3,000 in 5s = 600 tok/s)
+  const lineLarge = stripAnsi(
+    render({
+      ...fixedPayload(160),
+      session_id: 'sess-large',
+      context_window: {
+        total_input_tokens: 183000,
+        context_window_size: 1000000,
+        used_percentage: 18.3,
+      },
+    })
+  );
+  assert.ok(lineLarge.includes('600 tok/s'), `expected 600 tok/s for sess-large:\n${lineLarge}`);
+
+  // Smaller session updates to 62,000 (+2,000 in 4s = 500 tok/s) without triggering <70% reset against 183,000
+  const lineSmall = stripAnsi(
+    render({
+      ...fixedPayload(160),
+      session_id: 'sess-small',
+      context_window: {
+        total_input_tokens: 62000,
+        context_window_size: 1000000,
+        used_percentage: 6.2,
+      },
+    })
+  );
+  assert.ok(lineSmall.includes('500 tok/s'), `expected 500 tok/s for sess-small:\n${lineSmall}`);
+});
+
+test('high-thinking output throughput (total_output_tokens) + live working decay + effort/tokens/cache/mode/art badges + active folding', () => {
+  // 1) Separate ETA (context growth) from tok/s (total_output_tokens throughput) + live working refresh
+  const limit = 1000000;
+  let r = computeEtaFromSamples([], 70000, limit, 0, 'working', 130000);
+  // 10s later: context grew by +2,000 (72,000), but thinking/output grew by +10,000 (140,000) -> 1000 tok/s
+  r = computeEtaFromSamples(r.samples, 72000, limit, 10000, 'working', 140000);
+  assert.equal(fmtRate(r.rate), '1.0k', 'rate reflects 10k output/thinking burst in 10s');
+  // 10s later while still working on next step (tokens unchanged): rate dynamically decays to 10k / 20s = 500 tok/s
+  r = computeEtaFromSamples(r.samples, 72000, limit, 20000, 'working', 140000);
+  assert.equal(fmtRate(r.rate), '500', 'live rate refreshes dynamically while agent_state is working');
+
+  // 2) Helpers: fmtEffort, fmtTokens, fmtMode
+  assert.equal(fmtEffort({ effort: 'high' }), 'H');
+  assert.equal(fmtEffort({ effort: 'medium' }), 'M');
+  assert.equal(fmtEffort({}), null);
+  assert.equal(fmtTokens(850), '850');
+  assert.equal(fmtTokens(4500), '4.5k');
+  assert.equal(fmtTokens(82400), '82k');
+  assert.equal(fmtTokens(1048576), '1M');
+  assert.deepEqual(fmtMode({ cycle_mode: 'accept-edits', artifact_count: 7 }), {
+    mode: 'auto-edit',
+    art: 'art:7',
+  });
+
+  // 3) Full 1.4.9 render with effort, token count, cache hit %, mode, artifact count
+  const stateDir = path.join(tmpHome, '.config', 'agline');
+  const now = Date.now();
+  fs.writeFileSync(
+    path.join(stateDir, 'burn-state.json'),
+    JSON.stringify({
+      samples: [],
+      sessions: {
+        'sess-149': [{ t: now - 5000, used: 80000, out: 140000 }],
+      },
+    })
+  );
+  const full149 = stripAnsi(
+    render({
+      ...fixedPayloadBoth(220),
+      session_id: 'sess-149',
+      agent_state: 'working',
+      model: { id: 'Gemini 4 Argon (High)', display_name: 'Gemini 4 Argon (High)', effort: 'high' },
+      cycle_mode: 'accept-edits',
+      artifact_count: 5,
+      context_window: {
+        total_input_tokens: 82500,
+        total_output_tokens: 145000,
+        context_window_size: 1048576,
+        used_percentage: 7.87,
+        current_usage: {
+          input_tokens: 2500,
+          output_tokens: 5000,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 80000,
+        },
+      },
+    })
+  );
+  assert.ok(full149.includes('[Gemini 4 Argon · H]'), `effort badge:\n${full149}`);
+  assert.ok(full149.includes('[auto-edit]'), `mode badge:\n${full149}`);
+  assert.ok(full149.includes('art:5'), `artifact count:\n${full149}`);
+  assert.ok(full149.includes('(83k · ⚡97%)'), `context tokens + cache hit %:\n${full149}`);
+  assert.ok(full149.includes('1.0k tok/s'), `output throughput 5000 tok / 5s = 1.0k tok/s:\n${full149}`);
+
+  // 4) Active folding priority: when agent_state === 'working' at medium width (135),
+  //    secondary quota (3p5h) folds BEFORE live tok/s burn rate!
+  const active135 = stripAnsi(
+    render({
+      ...fixedPayloadBoth(135),
+      session_id: 'sess-149',
+      agent_state: 'working',
+      context_window: {
+        total_input_tokens: 82500,
+        total_output_tokens: 145000,
+        context_window_size: 1048576,
+        used_percentage: 7.87,
+      },
+    })
+  );
+  assert.ok(active135.includes('tok/s'), `active working state keeps tok/s at width 135:\n${active135}`);
+  assert.ok(!active135.includes('3p5h'), `secondary quota folded first while working:\n${active135}`);
+});
+
+test('gitInfo discovers .git from a repository subdirectory and via projectDir fallback', () => {
+  const repoRoot = fs.mkdtempSync(path.join(tmpHome, 'git-repo-'));
+  const gitDir = path.join(repoRoot, '.git');
+  const subDir = path.join(repoRoot, 'packages', 'core', 'src');
+  fs.mkdirSync(path.join(gitDir, 'refs', 'heads', 'feat'), { recursive: true });
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.writeFileSync(path.join(gitDir, 'HEAD'), 'ref: refs/heads/feat/realtime\n');
+  fs.writeFileSync(path.join(gitDir, 'refs', 'heads', 'feat', 'realtime'), '1234567890abcdef\n');
+
+  const fromSub = gitInfo(subDir);
+  assert.equal(fromSub?.branch, 'feat/realtime', 'found .git by walking up from subdirectory');
+
+  const outsideDir = path.join(tmpHome, 'no-git-here');
+  fs.mkdirSync(outsideDir, { recursive: true });
+  const fromProjectFallback = gitInfo(outsideDir, repoRoot);
+  assert.equal(fromProjectFallback?.branch, 'feat/realtime', 'found .git via projectDir fallback');
 });
 
 // ---------- install/uninstall shim (CLI end-to-end, temp HOME per case) ----------

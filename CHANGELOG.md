@@ -3,6 +3,25 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.9] - 2026-11-01
+
+### Added
+
+- **Effort badge**: `model.effort` rides inside the model badge as a compact tag (`[Gemini 4 Argon · H]`, also `M` / `L` / `MAX` / `MIN`). Toggle `showEffort` (default `true`).
+- **Context size and cache hit**: a compact token count next to the context percent (`82k`, `4.5k`, `1M`) and, when `current_usage` reports cache reads, a cache-hit percent (`⚡97%`). Toggle `showContextTokens` (default `true`).
+- **Mode and artifacts**: `cycle_mode` as a short badge (`accept-edits` → `[auto-edit]`, `auto` / `yolo` → `[auto]`, `plan` → `[plan]`) and `artifact_count` as `art:5`. Toggle `showMode` (default `true`). `default` / `normal` stay hidden.
+- **`burnWindowMs`** (default `2500`, range `0..120000`): burst window used to measure instantaneous tok/s.
+
+### Changed
+
+- **Burn rate is a live burst, per session.** tok/s is the recent output/thinking step (`total_output_tokens` when it outgrows context usage) inside `burnWindowMs`, not a diluted average across idle plateaus. While `agent_state` is working the rate keeps decaying on every statusline tick. Samples are stored under `session_id` (newest 20 sessions kept) so concurrent conversations no longer reset each other. While the agent is working, a narrow terminal folds the secondary quota before the live tok/s; effort, token count and mode fold first either way. Idle drop order stays: extras → burn rate → secondary quota → ETA → weekly → countdowns.
+- **Git lookup walks upward** from the workspace directory to `.git`, and falls back to `workspace.project_dir`, so a subdirectory cwd still shows the branch.
+
+### Fixed
+
+- `⚡` (U+26A1) counts as display width 2, and a variation selector no longer widens an already-wide base character, so truncation stays aligned.
+- Burn-state writes use a pid-scoped temp file, so two sessions renaming at once do not clobber the file.
+
 ## [0.2.8] - 2026-10-21
 
 ### Added

@@ -12,18 +12,19 @@ Inspired by agy-hud (MIT) by AllenMuu — rewritten from scratch for Antigravity
 ## What it shows
 
 ```
-[Gemini 4 Argon] │ veyra git:(main*) │ Context ▰▰▰░░░░░░░ 30% │ ETA 2h10m │ 317 tok/s │ 5h ▰▰▰▰▰▱ 77% · 2h15m · Wk ▰▱▱▱▱▱ 10% · 3d4h
+[Gemini 4 Argon · H] │ veyra git:(main*) [auto-edit] │ Context ▰▰▰░░░░░░░ 30% (82k · ⚡97%) │ ETA 2h10m │ 1.0k tok/s │ 5h ▰▰▰▰▰▱ 77% · 2h15m · Wk ▰▱▱▱▱▱ 10% · 3d4h
 ```
 
 - **Spinner** (`◐ ◓ ◑ ◒`) while the agent is active
-- **Model badge** (bold bright cyan)
-- **Workspace + git** branch, dirty `*`, `[⇅]` when local/`origin` hashes differ (pure filesystem reads, no `git` process; the compared remote is always `origin`). Works in linked worktrees via `commondir` resolution.
-- **Context** bar from `context_window.used_percentage` (green → yellow at `contextWarning` → red at `contextCritical`, plus `⚠ /compact` at critical)
-- **ETA** to context exhaustion from a rolling burn-rate (`~/.config/agline/burn-state.json`)
+- **Model badge** (bold bright cyan), with a compact effort tag (`· H` / `M` / `L` / `MAX` / `MIN`) from `model.effort`
+- **Workspace + git** branch, dirty `*`, `[⇅]` when local/`origin` hashes differ (pure filesystem reads, no `git` process; the compared remote is always `origin`). `.git` is found by walking up from the workspace directory, with a fallback to `workspace.project_dir`. Linked worktrees resolve via `commondir`.
+- **Mode** badge from `cycle_mode` (`[auto-edit]`, `[auto]`, `[plan]`) and an artifact count (`art:5`)
+- **Context** bar from `context_window.used_percentage` (green → yellow at `contextWarning` → red at `contextCritical`, plus `⚠ /compact` at critical), with a compact token count and cache-hit percent (`82k · ⚡97%`)
+- **ETA** to context exhaustion from a rolling burn-rate (`~/.config/agline/burn-state.json`, kept per `session_id`)
 - **Quota** 5h / weekly buckets with reset countdowns. The current model's family leads (`5h`/`Wk`); when the payload carries the other family too, it rides along in compact tagged form (`3p5h`/`3pWk` or `G5h`/`GWk`, no countdowns — disable via `showSecondaryQuota`)
-- **Burn rate** — live token throughput (`317 tok/s`) from the same rolling samples as the ETA
+- **Burn rate** — live token throughput (`1.0k tok/s`) from the recent output/thinking burst, decaying on every tick while the agent is working
 
-Segments drop progressively (burn rate → secondary quota family → ETA → weekly quota → countdowns → `…` truncation) to fit the terminal width. Percentages render at natural width with a single space (`9%`, `45%`, `100%`), and countdowns are compact (`2h46m`, `3d4h`). ANSI-aware: never cuts inside an escape sequence. Respects `NO_COLOR`.
+Segments drop progressively to fit the terminal width. Effort, token count and mode fold first. While the agent is working the secondary quota folds before the live tok/s; while idle the burn rate folds first. Then ETA → weekly quota → countdowns → `…` truncation. Percentages render at natural width with a single space (`9%`, `45%`, `100%`), and countdowns are compact (`2h46m`, `3d4h`). ANSI-aware: never cuts inside an escape sequence. Respects `NO_COLOR`.
 
 ## Install
 
@@ -124,18 +125,23 @@ is broken (0 otherwise). No network calls.
   "maxWidth": null,
   "contextWarning": 70,
   "contextCritical": 85,
+  "burnWindowMs": 2500,
   "showEta": true,
   "showBurnRate": true,
   "showQuota": true,
   "showSecondaryQuota": true,
-  "showGit": true
+  "showGit": true,
+  "showEffort": true,
+  "showContextTokens": true,
+  "showMode": true
 }
 ```
 
 - `barWidth` / `quotaBarWidth` — cells in the context / quota bars (`▰`/`▱`)
 - `maxWidth` — hard cap for the rendered line; `null` uses `terminal_width` from the payload (fallback 80), minus 2, floor 40
 - `contextWarning` / `contextCritical` — percent thresholds for yellow / red (and `⚠ /compact`)
-- `showEta` / `showBurnRate` / `showQuota` / `showGit` — segment toggles
+- `burnWindowMs` — burst window in milliseconds for the live tok/s measurement (`0..120000`)
+- `showEta` / `showBurnRate` / `showQuota` / `showGit` / `showEffort` / `showContextTokens` / `showMode` — segment toggles
 - `showSecondaryQuota` — also show the *other* quota family in compact tagged form (`3p5h`/`3pWk` while on Gemini, `G5h`/`GWk` while on a third-party model)
 
 ## Files
