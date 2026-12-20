@@ -12,5 +12,8 @@
   "showGit": true,
   "showEffort": true,
   "showContextTokens": true,
-  "showMode": true
+  "showMode": true,
+  "showTasks": true,
+  "showCost": false,
+  "showHealth": true
 }

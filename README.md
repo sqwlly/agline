@@ -3,7 +3,7 @@
 A zero-dependency, single-line statusline HUD for **Google Antigravity CLI** (`agy`).
 One Node.js ESM file — no `npm install`, no build step. Node 18+ is enough.
 
-Inspired by agy-hud (MIT) by AllenMuu — rewritten from scratch for Antigravity CLI 1.4.3's statusline protocol.
+Inspired by agy-hud (MIT) by AllenMuu — rewritten from scratch for Antigravity CLI 1.4.3–1.6.x's statusline protocol.
 
 ![agline in action](docs/demo.svg)
 
@@ -12,19 +12,20 @@ Inspired by agy-hud (MIT) by AllenMuu — rewritten from scratch for Antigravity
 ## What it shows
 
 ```
-[Gemini 4 Argon · H] │ veyra git:(main*) [auto-edit] │ Context ▰▰▰░░░░░░░ 30% (82k · ⚡97%) │ ETA 2h10m │ 1.0k tok/s │ 5h ▰▰▰▰▰▱ 77% · 2h15m · Wk ▰▱▱▱▱▱ 10% · 3d4h
+◐ [Gemini Neon · XH] │ veyra git:(main*) [auto-edit] │ Context ▰▰▰▰▰▱▱▱▱▱ 48% (247k/512k · ⚡94%) │ ETA 18m │ 1.0k tok/s │ 5h ▰▰▰▰▰▱ 89% · 3h48m · Wk ▰▰▰▰▰▱ 87% · 6d6h │ 3p5h ▰▰▰▰▰▰ 100% · 3pWk ▰▱▱▱▱▱ 15%
 ```
 
-- **Spinner** (`◐ ◓ ◑ ◒`) while the agent is active
-- **Model badge** (bold bright cyan), with a compact effort tag (`· H` / `M` / `L` / `MAX` / `MIN`) from `model.effort`
-- **Workspace + git** branch, dirty `*`, `[⇅]` when local/`origin` hashes differ (pure filesystem reads, no `git` process; the compared remote is always `origin`). `.git` is found by walking up from the workspace directory, with a fallback to `workspace.project_dir`. Linked worktrees resolve via `commondir`.
-- **Mode** badge from `cycle_mode` (`[auto-edit]`, `[auto]`, `[plan]`) and an artifact count (`art:5`)
-- **Context** bar from `context_window.used_percentage` (green → yellow at `contextWarning` → red at `contextCritical`, plus `⚠ /compact` at critical), with a compact token count and cache-hit percent (`82k · ⚡97%`)
-- **ETA** to context exhaustion from a rolling burn-rate (`~/.config/agline/burn-state.json`, kept per `session_id`)
-- **Quota** 5h / weekly buckets with reset countdowns. The current model's family leads (`5h`/`Wk`); when the payload carries the other family too, it rides along in compact tagged form (`3p5h`/`3pWk` or `G5h`/`GWk`, no countdowns — disable via `showSecondaryQuota`)
+- **Activity indicator** attached to the model badge: spinner (`◐ ◓ ◑ ◒`) while active, `!` + `confirm` when awaiting tool approval, `✕` on error
+- **Model badge** (bold bright cyan), with a compact effort tag (`· XH` / `H` / `M` / `L` / `MAX` / `MIN`) from `model.effort` (deduplicating trailing `(XHigh)` / `(High)` / `(Extra)` qualifiers)
+- **Workspace + VCS** branch, dirty `*`, `[⇅]` when local/`origin` hashes differ (pure filesystem reads for git, with fallback to `vcs.branch`/`vcs.dirty` for `jj`/`hg`). `.git` is found by walking up from the workspace directory, with a fallback to `workspace.project_dir`. Linked worktrees resolve via `commondir`.
+- **Mode & activity** badges from `cycle_mode` (`[auto-edit]`, `[auto]`, `[plan]`), `[sbx]` when sandboxed, Vim mode (`[NOR]`/`[INS]`/`[VIS]`), artifact count (`art:5`), and live task counters (`sub:N`, `bg:N`, `q:N`)
+- **Context** bar from `context_window.used_percentage` (green → yellow at `contextWarning` → red at `contextCritical`), with token count, inferred auto-compaction ceiling on `agy >= 1.5.30` (`247k/512k`), and cache-hit percent (`⚡94%`). When aligned with the auto-compaction ceiling, high usage shows calm inline `⟳ auto` (`85%–99%`) / `⟳ compact` (`>= 100%`) cues instead of an alarmist `⚠️ /compact`.
+- **ETA** to context compaction/exhaustion from a rolling burn-rate (`~/.config/agline/burn-state.json`, kept per `session_id`), automatically aligned with the active auto-compaction ceiling (`~512k` or `AGY_CLI_AUTO_COMPACT_OVERRIDE`)
+- **Quota** 5h / weekly buckets with reset countdowns (skipping disabled buckets and supporting count-based `remaining_amount`). First-party Gemini / Orchestrator models lead with the `gemini` family; third-party models lead with `3p`. The secondary family rides along in its own compact segment (`3p5h`/`3pWk` or `G5h`/`GWk`, no countdowns — disable via `showSecondaryQuota`)
 - **Burn rate** — live token throughput (`1.0k tok/s`) from the recent output/thinking burst, decaying on every tick while the agent is working
+- **Optional**: `agy-guardian` health badge (`showHealth: true`) and session spend `$0.42` (`showCost: false`, opt-in for PAYG / API-key users)
 
-Segments drop progressively to fit the terminal width. Effort, token count and mode fold first. While the agent is working the secondary quota folds before the live tok/s; while idle the burn rate folds first. Then ETA → weekly quota → countdowns → `…` truncation. Percentages render at natural width with a single space (`9%`, `45%`, `100%`), and countdowns are compact (`2h46m`, `3d4h`). ANSI-aware: never cuts inside an escape sequence. Respects `NO_COLOR`.
+Segments drop progressively to fit the terminal width. Secondary quota folds before primary session details; badges fold before context token counts (`247k/512k · ⚡94%`); while working live `tok/s` stays ahead of secondary quota, and while idle burn rate drops first. Then ETA → weekly quota → countdowns → `…` truncation. Percentages render at natural width with a single space (`9%`, `45%`, `100%`), and countdowns are compact (`2h46m`, `3d4h`). ANSI-aware: never cuts inside an escape sequence. Respects `NO_COLOR`.
 
 ## Install
 
@@ -133,16 +134,19 @@ is broken (0 otherwise). No network calls.
   "showGit": true,
   "showEffort": true,
   "showContextTokens": true,
-  "showMode": true
+  "showMode": true,
+  "showTasks": true,
+  "showCost": false,
+  "showHealth": true
 }
 ```
 
 - `barWidth` / `quotaBarWidth` — cells in the context / quota bars (`▰`/`▱`)
 - `maxWidth` — hard cap for the rendered line; `null` uses `terminal_width` from the payload (fallback 80), minus 2, floor 40
-- `contextWarning` / `contextCritical` — percent thresholds for yellow / red (and `⚠ /compact`)
+- `contextWarning` / `contextCritical` — percent thresholds for yellow / red (and inline `⟳ auto` / `⚠️ /compact` cues)
 - `burnWindowMs` — burst window in milliseconds for the live tok/s measurement (`0..120000`)
-- `showEta` / `showBurnRate` / `showQuota` / `showGit` / `showEffort` / `showContextTokens` / `showMode` — segment toggles
-- `showSecondaryQuota` — also show the *other* quota family in compact tagged form (`3p5h`/`3pWk` while on Gemini, `G5h`/`GWk` while on a third-party model)
+- `showEta` / `showBurnRate` / `showQuota` / `showGit` / `showEffort` / `showContextTokens` / `showMode` / `showTasks` / `showCost` / `showHealth` — segment toggles
+- `showSecondaryQuota` — also show the *other* quota family in its own compact segment (`3p5h`/`3pWk` while on Gemini, `G5h`/`GWk` while on a third-party model)
 
 ## Files
 

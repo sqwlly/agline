@@ -2,19 +2,21 @@
 // agline — zero-dependency single-line statusline HUD for Antigravity CLI (agy).
 // Reads one JSON payload from stdin, prints exactly one line to stdout.
 // Inspired by agy-hud (MIT) by AllenMuu — rewritten from scratch for
-// Antigravity CLI 1.4.3's statusline protocol.
+// Antigravity CLI 1.4.3–1.6.x's statusline protocol.
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.2.9';
+const VERSION = '0.3.0';
 
 const HOME = os.homedir();
 const CONFIG_DIR = path.join(HOME, '.config', 'agline');
 const CONFIG_PATH = path.join(CONFIG_DIR, 'config.json');
 const BURN_PATH = path.join(CONFIG_DIR, 'burn-state.json');
+const GUARDIAN_HEALTH_PATH = path.join(HOME, '.config', 'agy-guardian', 'health.json');
+const GUARDIAN_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 const STDIN_MAX_BYTES = 1024 * 1024;
 const STDIN_OVERALL_MS = 2000;
@@ -35,6 +37,9 @@ const DEFAULTS = {
   showEffort: true,
   showContextTokens: true,
   showMode: true,
+  showTasks: true,
+  showCost: false,
+  showHealth: true,
 };
 
 // ---------- ANSI (hand-rolled, NO_COLOR aware) ----------
@@ -50,12 +55,22 @@ function sanitize(s) {
   return String(s).replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
 }
 
-// Extract a compact effort tag ("H", "M", "L", "MAX", "MIN") from model.effort.
+// Extract a compact effort tag ("XH", "H", "M", "L", "MAX", "MIN") from model.effort.
 function fmtEffort(model) {
   const raw = typeof model?.effort === 'string' ? model.effort.trim().toLowerCase() : '';
   if (!raw) return null;
-  const map = { high: 'H', medium: 'M', low: 'L', max: 'MAX', min: 'MIN' };
-  return map[raw] || sanitize(raw.toUpperCase());
+  const map = {
+    xhigh: 'XH',
+    extra: 'XH',
+    high: 'H',
+    medium: 'M',
+    low: 'L',
+    max: 'MAX',
+    min: 'MIN',
+    none: null,
+  };
+  if (Object.prototype.hasOwnProperty.call(map, raw)) return map[raw];
+  return sanitize(raw.toUpperCase());
 }
 
 // Compact token count label (e.g. 82400 -> "82k", 4500 -> "4.5k", 1048576 -> "1M").
@@ -68,12 +83,40 @@ function fmtTokens(n) {
 }
 
 // Drop a trailing effort qualifier ("Gemini 4 Argon (High)" -> "Gemini 4
-// Argon"): it says nothing about the model and only widens the badge. Only
-// known effort words are stripped; any other parenthetical is kept.
+// Argon", "Gemini Neon (XHigh)" -> "Gemini Neon"): it duplicates model.effort
+// and widens the badge. Only known effort words are stripped; any other
+// parenthetical (e.g. "Orchestrator (Neon)" or "Model (Beta)") is kept.
 function stripEffort(name) {
   const s = String(name);
-  const stripped = s.replace(/\s*\((?:high|medium|low|max|min)\)\s*$/i, '');
+  const stripped = s.replace(/\s*\((?:xhigh|extra|high|medium|low|max|min|none)\)\s*$/i, '');
   return stripped.trim() ? stripped : s;
+}
+
+// Infer the active context ceiling (auto-compaction threshold in agy >= 1.5.30,
+// or raw context_window_size in earlier versions) from (used, used_percentage,
+// context_window_size). agy >= 1.5.30 aligns used_percentage with the active
+// auto-compaction ceiling (e.g. 512k on 1M models, or AGY_CLI_AUTO_COMPACT_OVERRIDE)
+// while keeping context_window_size at the model's raw capacity.
+function resolveContextCeiling(used, pct, rawLimit) {
+  const raw = typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 0;
+  if (
+    typeof used === 'number' &&
+    Number.isFinite(used) &&
+    used > 0 &&
+    typeof pct === 'number' &&
+    Number.isFinite(pct) &&
+    pct > 0
+  ) {
+    const inferred = Math.round(used / (pct / 100));
+    if (inferred > 0) {
+      if (raw > 0) {
+        if (inferred >= raw * 0.97) return raw;
+        return inferred;
+      }
+      return inferred;
+    }
+  }
+  return raw;
 }
 
 // Display width in terminal cells: ANSI sequences are zero-width, code points
@@ -179,6 +222,9 @@ function loadConfig() {
     'showEffort',
     'showContextTokens',
     'showMode',
+    'showTasks',
+    'showCost',
+    'showHealth',
   ]) {
     if (typeof cfg[k] === 'boolean') out[k] = cfg[k];
   }
@@ -488,30 +534,42 @@ function fmtRate(tokensPerMin) {
 // The payload carries per-family buckets named "<family>-5h" / "<family>-weekly"
 // ("gemini-*" for Gemini models, "3p-*" for third-party ones). Parse whatever
 // families are actually present so future keys (e.g. "claude-5h") just work.
+function isUsableQuotaBucket(q) {
+  if (!q || typeof q !== 'object' || q.disabled === true) return false;
+  return (
+    (typeof q.remaining_fraction === 'number' && Number.isFinite(q.remaining_fraction)) ||
+    (typeof q.remaining_amount === 'number' && Number.isFinite(q.remaining_amount) && q.remaining_amount >= 0)
+  );
+}
+
 function quotaFamilies(quota) {
   const fams = new Map();
   if (!quota || typeof quota !== 'object') return fams;
   for (const key of Object.keys(quota)) {
     const m = /^(.+)-(5h|weekly)$/.exec(key);
     if (!m) continue;
+    const bucket = quota[key];
+    if (bucket && typeof bucket === 'object' && bucket.disabled === true) continue;
     let g = fams.get(m[1]);
     if (!g) fams.set(m[1], (g = {}));
-    g[m[2] === '5h' ? 'fiveHour' : 'weekly'] = quota[key];
+    g[m[2] === '5h' ? 'fiveHour' : 'weekly'] = bucket;
   }
   return fams;
 }
 
-// gemini models get the gemini family, everything else the third-party one;
-// when the preferred family is absent or carries no usable bucket, fall back
-// to any family that does (a family named after the model wins the tie).
-function selectQuotaFamily(modelName, fams) {
+// First-party Gemini / Orchestrator models get the gemini family, everything
+// else the third-party one; when the preferred family is absent or carries no
+// usable bucket, fall back to any family that does (a family named after the
+// model wins the tie).
+const GEMINI_MODEL_RE = /\b(?:gemini|orchestrator|neon|carbon|helium|hydrogen|argon)\b/i;
+
+function selectQuotaFamily(modelName, fams, modelId = '') {
   if (!fams.size) return null;
-  const usable = (g) =>
-    (g && Number.isFinite(g.fiveHour?.remaining_fraction)) ||
-    (g && Number.isFinite(g.weekly?.remaining_fraction));
-  const prefer = /gemini/i.test(modelName) ? 'gemini' : '3p';
+  const usable = (g) => !!g && (isUsableQuotaBucket(g.fiveHour) || isUsableQuotaBucket(g.weekly));
+  const combined = `${String(modelName || '')} ${String(modelId || '')}`;
+  const prefer = GEMINI_MODEL_RE.test(combined) ? 'gemini' : '3p';
   if (fams.has(prefer) && usable(fams.get(prefer))) return prefer;
-  const lower = String(modelName).toLowerCase();
+  const lower = combined.toLowerCase();
   for (const [fam, g] of fams) {
     if (fam !== prefer && fam !== 'gemini' && lower.includes(fam) && usable(g)) return fam;
   }
@@ -522,11 +580,12 @@ function selectQuotaFamily(modelName, fams) {
 }
 
 function quotaBlock(q, label, cfg, opts) {
-  if (!q || typeof q !== 'object') return null;
-  if (typeof q.remaining_fraction !== 'number' || !Number.isFinite(q.remaining_fraction)) {
-    return null;
-  }
-  const frac = Math.max(0, Math.min(1, q.remaining_fraction));
+  if (!q || typeof q !== 'object' || q.disabled === true) return null;
+  const hasFrac = typeof q.remaining_fraction === 'number' && Number.isFinite(q.remaining_fraction);
+  const hasAmt =
+    typeof q.remaining_amount === 'number' && Number.isFinite(q.remaining_amount) && q.remaining_amount >= 0;
+  if (!hasFrac && !hasAmt) return null;
+
   const now = Date.now();
   let resetMs = null;
   if (typeof q.reset_time === 'number' && Number.isFinite(q.reset_time)) {
@@ -540,12 +599,20 @@ function quotaBlock(q, label, cfg, opts) {
   }
   let countdown = null;
   if (resetMs !== null && resetMs > 0) countdown = fmtCountdown(resetMs);
-  // A reset_time in the past means the bucket has not refreshed yet: show the
-  // real remaining_fraction and no countdown (do not fake 100%).
-  const pct = Math.round(frac * 100);
-  const code = pct > 40 ? 32 : pct > 20 ? 33 : 31;
-  const b = bar(pct, cfg.quotaBarWidth);
-  let s = `${dim(label)} ${esc(code, b.filled)}${dim(b.empty)} ${esc(`1;${code}`, `${pct}%`)}`;
+
+  let s;
+  if (hasFrac) {
+    const frac = Math.max(0, Math.min(1, q.remaining_fraction));
+    // A reset_time in the past means the bucket has not refreshed yet: show the
+    // real remaining_fraction and no countdown (do not fake 100%).
+    const pct = Math.round(frac * 100);
+    const code = pct > 40 ? 32 : pct > 20 ? 33 : 31;
+    const b = bar(pct, cfg.quotaBarWidth);
+    s = `${dim(label)} ${esc(code, b.filled)}${dim(b.empty)} ${esc(`1;${code}`, `${pct}%`)}`;
+  } else {
+    const amt = fmtTokens(q.remaining_amount) ?? String(Math.round(q.remaining_amount));
+    s = `${dim(label)} ${esc('1;36', amt)}`;
+  }
   if (countdown && !opts.dropCountdowns) s += ` ${dim('·')} ${dim(countdown)}`;
   return s;
 }
@@ -554,6 +621,40 @@ function quotaBlock(q, label, cfg, opts) {
 // buildLine is a pure layout function: everything with side effects or I/O
 // (git, burn-rate sampling) is computed once in render() and passed in via
 // `fx`.
+function readGuardianHealth(sessionId, now = Date.now()) {
+  if (typeof sessionId !== 'string' || !sessionId) return null;
+  const data = readJson(GUARDIAN_HEALTH_PATH, null);
+  const entry = data?.sessions?.[sessionId];
+  if (!entry || typeof entry !== 'object') return null;
+  if (typeof entry.updatedAt === 'number' && now - entry.updatedAt > GUARDIAN_MAX_AGE_MS) {
+    return null;
+  }
+  const level =
+    entry.level === 'critical' || entry.level === 'warn' || entry.level === 'ok'
+      ? entry.level
+      : null;
+  if (!level) return null;
+  const steps =
+    typeof entry.steps === 'number' && Number.isFinite(entry.steps) && entry.steps >= 0
+      ? Math.round(entry.steps)
+      : 0;
+  const error400Count =
+    typeof entry.error400Count === 'number' &&
+    Number.isFinite(entry.error400Count) &&
+    entry.error400Count > 0
+      ? Math.round(entry.error400Count)
+      : 0;
+  const action =
+    typeof entry.action === 'string'
+      ? entry.action
+      : level === 'critical'
+        ? 'handoff'
+        : level === 'warn'
+          ? 'compact'
+          : 'ok';
+  return { level, action, steps, error400Count };
+}
+
 function fmtMode(p) {
   const raw = typeof p.cycle_mode === 'string' ? p.cycle_mode.trim().toLowerCase() : '';
   const map = { 'accept-edits': 'auto-edit', auto: 'auto', yolo: 'auto', plan: 'plan' };
@@ -565,71 +666,178 @@ function fmtMode(p) {
   return { mode, art };
 }
 
+function fmtTasks(p) {
+  const runningSubs = Array.isArray(p.subagents)
+    ? p.subagents.filter((s) => s && typeof s === 'object' && s.status === 'running').length
+    : 0;
+  const bgTasks =
+    typeof p.task_count === 'number' && Number.isFinite(p.task_count) && p.task_count > 0
+      ? Math.round(p.task_count)
+      : 0;
+  const queued =
+    typeof p.pending_input_count === 'number' &&
+    Number.isFinite(p.pending_input_count) &&
+    p.pending_input_count > 0
+      ? Math.round(p.pending_input_count)
+      : 0;
+  return {
+    sub: runningSubs > 0 ? `sub:${runningSubs}` : null,
+    bg: bgTasks > 0 ? `bg:${bgTasks}` : null,
+    queued: queued > 0 ? `q:${queued}` : null,
+    sandbox: p.sandbox?.enabled === true,
+    confirm: p.tool_confirmation_pending === true,
+  };
+}
+
+function fmtVim(p) {
+  const raw = typeof p.vim?.mode === 'string' ? p.vim.mode.trim().toUpperCase() : '';
+  if (!raw) return null;
+  const map = { NORMAL: 'NOR', INSERT: 'INS', VISUAL: 'VIS', 'VISUAL LINE': 'V-L' };
+  return map[raw] || sanitize(raw);
+}
+
+function fmtCost(cost) {
+  const usd = numOrNull(cost?.total_usd);
+  if (usd === null || usd <= 0) return null;
+  if (usd < 0.01) return `$${usd.toFixed(3)}`;
+  return `$${usd.toFixed(2)}`;
+}
+
 function buildLine(p, cfg, opts, fx) {
   const segs = [];
-  const active = typeof p.agent_state === 'string' && p.agent_state !== '' && p.agent_state !== 'idle';
-  if (active) {
+  const state = typeof p.agent_state === 'string' ? p.agent_state.trim().toLowerCase() : '';
+  const active = state !== '' && state !== 'idle';
+
+  // Attach activity glyph directly to the model badge (no extra separator):
+  // cleaner left edge, saves 3 columns, and highlights confirm/error states.
+  let lead = '';
+  if (fx.tasks?.confirm) {
+    lead = `${esc('1;93', '!')} `;
+  } else if (state === 'error') {
+    lead = `${esc('1;31', '✕')} `;
+  } else if (active) {
     const frames = ['◐', '◓', '◑', '◒'];
-    segs.push(esc(93, frames[Math.floor(Date.now() / 150) % 4]));
+    lead = `${esc(93, frames[Math.floor(Date.now() / 150) % 4])} `;
   }
 
-  const effortSuffix = cfg.showEffort && !opts.dropExtras && fx.effort ? ` · ${fx.effort}` : '';
-  segs.push(esc('1;96', `[${fx.modelName}${effortSuffix}]`));
+  const dropBadges = !!(opts.dropBadges || opts.dropExtras);
+  const dropTokens = !!(opts.dropTokens || opts.dropExtras);
+
+  const showEff = cfg.showEffort && !dropBadges && fx.effort;
+  const badge = showEff
+    ? `${esc('1;96', `[${fx.modelName}`)}${esc(36, ` · ${fx.effort}`)}${esc('1;96', ']')}`
+    : esc('1;96', `[${fx.modelName}]`);
+  segs.push(`${lead}${badge}`);
 
   let wsSeg = esc('1;97', fx.wsBase);
   if (fx.gi) {
     const branch = sanitize(fx.gi.branch);
-    wsSeg += ` ${esc(35, `git:(${branch}${fx.gi.dirty ? esc(93, '*') : ''})`)}`;
+    const vcsName = sanitize(fx.gi.vcsType || 'git');
+    wsSeg += ` ${esc(35, `${vcsName}:(${branch}${fx.gi.dirty ? esc(93, '*') : ''})`)}`;
     if (fx.gi.diverged) wsSeg += ` ${esc(35, '[⇅]')}`;
   }
-  if (cfg.showMode && !opts.dropExtras) {
+  if (cfg.showMode && !dropBadges) {
     if (fx.mode) wsSeg += ` ${esc(33, `[${fx.mode}]`)}`;
+    if (fx.tasks?.sandbox) wsSeg += ` ${esc(32, '[sbx]')}`;
+    if (fx.vim) wsSeg += ` ${esc(35, `[${fx.vim}]`)}`;
     if (fx.art) wsSeg += ` ${dim(fx.art)}`;
   }
+  if (cfg.showTasks && !dropBadges && fx.tasks) {
+    if (fx.tasks.sub) wsSeg += ` ${esc(36, fx.tasks.sub)}`;
+    if (fx.tasks.bg) wsSeg += ` ${dim(fx.tasks.bg)}`;
+    if (fx.tasks.queued) wsSeg += ` ${esc(33, fx.tasks.queued)}`;
+  }
   segs.push(wsSeg);
+
+  if (fx.tasks?.confirm) {
+    segs.push(esc('1;93', 'confirm'));
+  }
+
+  const guardianAlert =
+    cfg.showHealth && fx.health && (fx.health.level === 'critical' || fx.health.level === 'warn');
 
   const ctxCode = fx.pct >= cfg.contextCritical ? 31 : fx.pct >= cfg.contextWarning ? 33 : 32;
   const cb = bar(fx.pct, cfg.barWidth);
   let ctxSeg = `${dim('Context')} ${esc(ctxCode, cb.filled)}${dim(cb.empty)} ${esc(`1;${ctxCode}`, `${fx.pctLabel}%`)}`;
-  if (cfg.showContextTokens && !opts.dropExtras && fx.tokLabel) {
-    const cacheNote = fx.cachePct !== null && fx.cachePct > 0 ? ` · ⚡${fx.cachePct}%` : '';
-    ctxSeg += ` ${dim(`(${fx.tokLabel}${cacheNote})`)}`;
+  if (cfg.showContextTokens && !dropTokens && fx.tokLabel) {
+    let detail = dim(fx.tokLabel);
+    if (fx.cachePct !== null && fx.cachePct > 0) {
+      const cacheStr = `⚡${fx.cachePct}%`;
+      const cacheStyled = fx.cachePct < 40 ? esc(33, cacheStr) : dim(cacheStr);
+      detail += `${dim(' · ')}${cacheStyled}`;
+    }
+    ctxSeg += ` ${dim('(')}${detail}${dim(')')}`;
+  }
+  if (!guardianAlert && fx.pct >= cfg.contextCritical && fx.ceilingAligned) {
+    // agy >= 1.5.30 aligns used_percentage with the auto-compaction ceiling
+    // (with raw context headroom still behind it): show a calm inline cue
+    // attached to Context instead of an alarmist manual /compact warning.
+    ctxSeg += fx.pct >= 100 ? ` ${esc('1;93', '⟳ compact')}` : ` ${esc(33, '⟳ auto')}`;
   }
   segs.push(ctxSeg);
 
   if (cfg.showEta && !opts.dropEta && fx.eta) segs.push(dim(`ETA ${fx.eta}`));
   if (cfg.showBurnRate && !opts.dropRate && fx.rate) segs.push(dim(`${fmtRate(fx.rate)} tok/s`));
+  if (cfg.showCost && !dropBadges && fx.cost) segs.push(dim(fx.cost));
 
-  if (fx.pct >= cfg.contextCritical) segs.push(esc(93, '⚠️ /compact'));
+  if (cfg.showHealth && fx.health) {
+    if (fx.health.level === 'critical') {
+      const tag =
+        fx.health.error400Count > 0
+          ? '⚠️ 400 · /new'
+          : fx.health.steps > 0 && !dropBadges
+            ? `⚠️ ${fx.health.steps}s · /handoff`
+            : '⚠️ /handoff';
+      segs.push(esc('1;31', tag));
+    } else if (fx.health.level === 'warn') {
+      const tag =
+        fx.health.steps > 0 && !dropBadges
+          ? `⚠️ ${fx.health.steps}s · /compact`
+          : '⚠️ /compact';
+      segs.push(esc(93, tag));
+    } else {
+      if (fx.health.steps >= 50 && !dropBadges) {
+        segs.push(dim(`${fx.health.steps}s`));
+      }
+      if (fx.pct >= cfg.contextCritical && !fx.ceilingAligned) {
+        segs.push(esc(93, '⚠️ /compact'));
+      }
+    }
+  } else if (fx.pct >= cfg.contextCritical && !fx.ceilingAligned) {
+    segs.push(esc(93, '⚠️ /compact'));
+  }
 
   if (cfg.showQuota) {
     const fams = quotaFamilies(p.quota);
-    const fam = selectQuotaFamily(fx.modelName, fams);
+    const fam = selectQuotaFamily(fx.modelName, fams, fx.modelId);
     if (fam) {
       const g = fams.get(fam);
-      const blocks = [];
+      const primaryBlocks = [];
       const b5 = quotaBlock(g.fiveHour, '5h', cfg, opts);
-      if (b5) blocks.push(b5);
+      if (b5) primaryBlocks.push(b5);
       if (!opts.dropWeekly) {
         const bW = quotaBlock(g.weekly, 'Wk', cfg, opts);
-        if (bW) blocks.push(bW);
+        if (bW) primaryBlocks.push(bW);
       }
+      if (primaryBlocks.length) segs.push(primaryBlocks.join(` ${dim('·')} `));
+
       // Other families (e.g. the 3p quota while on a Gemini model) ride along
-      // in compact form: tagged labels, no countdowns, first thing to fold.
+      // in their own compact segment with no countdowns, first thing to fold.
       if (cfg.showSecondaryQuota && !opts.dropSecondary) {
+        const secondaryBlocks = [];
         for (const [other, og] of fams) {
           if (other === fam) continue;
           const tag = other === 'gemini' ? 'G' : other;
           const sopts = { ...opts, dropCountdowns: true };
           const s5 = quotaBlock(og.fiveHour, `${tag}5h`, cfg, sopts);
-          if (s5) blocks.push(s5);
+          if (s5) secondaryBlocks.push(s5);
           if (!opts.dropWeekly) {
             const sW = quotaBlock(og.weekly, `${tag}Wk`, cfg, sopts);
-            if (sW) blocks.push(sW);
+            if (sW) secondaryBlocks.push(sW);
           }
         }
+        if (secondaryBlocks.length) segs.push(secondaryBlocks.join(` ${dim('·')} `));
       }
-      if (blocks.length) segs.push(blocks.join(` ${dim('·')} `));
     }
   }
 
@@ -644,6 +852,7 @@ function numOrNull(v) {
 function render(p) {
   const cfg = loadConfig();
 
+  const modelId = sanitize(p.model?.id || '');
   const modelName = stripEffort(sanitize(p.model?.display_name || p.model?.id || 'Gemini'));
   const wsRaw = p.workspace?.current_dir || p.cwd || process.cwd();
   const ws = typeof wsRaw === 'string' && wsRaw ? wsRaw : process.cwd();
@@ -653,7 +862,7 @@ function render(p) {
   const pct = numOrNull(cw.used_percentage) ?? 0;
   const pctLabel = Math.max(0, Math.min(999, Math.round(pct)));
 
-  const limit = numOrNull(cw.context_window_size) ?? 0;
+  const rawLimit = numOrNull(cw.context_window_size) ?? 0;
   let used = numOrNull(cw.estimated_tokens_used);
   if (used === null) {
     const totalIn = numOrNull(cw.total_input_tokens);
@@ -682,13 +891,18 @@ function render(p) {
     }
     if (found) used = sum;
   }
-  if (used === null) used = (pct / 100) * limit;
+  const hasExplicitUsed = used !== null;
+  if (used === null) used = (pct / 100) * rawLimit;
+
+  const effectiveLimit = hasExplicitUsed ? resolveContextCeiling(used, pct, rawLimit) : rawLimit;
+  const ceilingAligned =
+    hasExplicitUsed && effectiveLimit > 0 && rawLimit > 0 && effectiveLimit < rawLimit * 0.95;
 
   const sessionId = p.session_id || p.conversation_id || null;
   const totalOut = numOrNull(cw.total_output_tokens);
   const burn =
     cfg.showEta || cfg.showBurnRate
-      ? computeBurn(used, limit, sessionId, p.agent_state, totalOut, cfg.burnWindowMs)
+      ? computeBurn(used, effectiveLimit, sessionId, p.agent_state, totalOut, cfg.burnWindowMs)
       : { eta: null, rate: null };
 
   const hasLiveTokens =
@@ -709,37 +923,68 @@ function render(p) {
       cachePct = Math.round((cacheRead / rawIn) * 100);
     }
   }
+
+  let gi = cfg.showGit ? gitInfo(ws, p.workspace?.project_dir) : null;
+  if (!gi && cfg.showGit && p.vcs && typeof p.vcs === 'object' && typeof p.vcs.branch === 'string' && p.vcs.branch.trim()) {
+    gi = {
+      branch: p.vcs.branch.trim(),
+      dirty: !!p.vcs.dirty,
+      diverged: false,
+      vcsType: typeof p.vcs.type === 'string' && p.vcs.type.trim() ? p.vcs.type.trim() : 'git',
+    };
+  }
+
+  let tokLabel = null;
+  if (hasLiveTokens && used > 0) {
+    const usedStr = fmtTokens(used);
+    if (usedStr) {
+      const ceilStr = ceilingAligned ? fmtTokens(effectiveLimit) : null;
+      tokLabel = ceilStr ? `${usedStr}/${ceilStr}` : usedStr;
+    }
+  }
+
   const { mode, art } = fmtMode(p);
   const fx = {
+    modelId,
     modelName,
     effort: fmtEffort(p.model),
     wsBase,
-    gi: cfg.showGit ? gitInfo(ws, p.workspace?.project_dir) : null,
+    gi,
     mode,
     art,
+    vim: fmtVim(p),
+    tasks: fmtTasks(p),
+    cost: cfg.showCost ? fmtCost(p.cost) : null,
     pct,
     pctLabel,
-    tokLabel: hasLiveTokens && used > 0 ? fmtTokens(used) : null,
+    ceilingAligned,
+    tokLabel,
     cachePct,
     eta: cfg.showEta ? burn.eta : null,
     rate: cfg.showBurnRate ? burn.rate : null,
+    health: cfg.showHealth ? readGuardianHealth(sessionId) : null,
   };
 
   const tw = Number(cfg.maxWidth ?? p.terminal_width);
   const effW = Math.max(40, (Number.isFinite(tw) && tw > 0 ? tw : 80) - 2);
   const active = typeof p.agent_state === 'string' && p.agent_state !== '' && p.agent_state !== 'idle';
+  // Drop secondary quota BEFORE primary session extras so medium-width terminals
+  // (e.g. 140-160 cols) keep effort, mode, and token/ceiling counts instead of
+  // sacrificing them for the other model family's quota.
   const attempts = active
     ? [
         {},
-        { dropExtras: true },
-        { dropExtras: true, dropSecondary: true },
-        { dropExtras: true, dropRate: true, dropSecondary: true },
-        { dropExtras: true, dropRate: true, dropSecondary: true, dropEta: true },
-        { dropExtras: true, dropRate: true, dropSecondary: true, dropEta: true, dropWeekly: true },
+        { dropSecondary: true },
+        { dropSecondary: true, dropBadges: true },
+        { dropSecondary: true, dropBadges: true, dropTokens: true },
+        { dropSecondary: true, dropBadges: true, dropTokens: true, dropRate: true },
+        { dropSecondary: true, dropBadges: true, dropTokens: true, dropRate: true, dropEta: true },
+        { dropSecondary: true, dropBadges: true, dropTokens: true, dropRate: true, dropEta: true, dropWeekly: true },
         {
-          dropExtras: true,
-          dropRate: true,
           dropSecondary: true,
+          dropBadges: true,
+          dropTokens: true,
+          dropRate: true,
           dropEta: true,
           dropWeekly: true,
           dropCountdowns: true,
@@ -747,15 +992,17 @@ function render(p) {
       ]
     : [
         {},
-        { dropExtras: true },
-        { dropExtras: true, dropRate: true },
-        { dropExtras: true, dropRate: true, dropSecondary: true },
-        { dropExtras: true, dropRate: true, dropSecondary: true, dropEta: true },
-        { dropExtras: true, dropRate: true, dropSecondary: true, dropEta: true, dropWeekly: true },
+        { dropRate: true },
+        { dropRate: true, dropSecondary: true },
+        { dropRate: true, dropSecondary: true, dropBadges: true },
+        { dropRate: true, dropSecondary: true, dropBadges: true, dropTokens: true },
+        { dropRate: true, dropSecondary: true, dropBadges: true, dropTokens: true, dropEta: true },
+        { dropRate: true, dropSecondary: true, dropBadges: true, dropTokens: true, dropEta: true, dropWeekly: true },
         {
-          dropExtras: true,
           dropRate: true,
           dropSecondary: true,
+          dropBadges: true,
+          dropTokens: true,
           dropEta: true,
           dropWeekly: true,
           dropCountdowns: true,
@@ -1283,6 +1530,9 @@ function validateConfig(cfg) {
     'showEffort',
     'showContextTokens',
     'showMode',
+    'showTasks',
+    'showCost',
+    'showHealth',
   ]) {
     if (cfg[k] !== undefined && typeof cfg[k] !== 'boolean') invalid.push(`${k} (want boolean)`);
   }
@@ -1490,7 +1740,12 @@ export {
   stripEffort,
   fmtEffort,
   fmtTokens,
+  resolveContextCeiling,
   fmtMode,
+  fmtTasks,
+  fmtVim,
+  fmtCost,
+  readGuardianHealth,
   gitInfo,
   vlen,
   truncateAnsi,

@@ -3,6 +3,23 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-20
+
+### Added
+
+- **Auto-compaction ceiling alignment (`agy >= 1.5.30`)**: infers the active auto-compaction ceiling (e.g. `512k` on 1M Gemini models or `AGY_CLI_AUTO_COMPACT_OVERRIDE`) via `resolveContextCeiling()`, displays `used/ceiling` (`247k/512k · ⚡94%`), aligns `ETA` to the actual compaction ceiling instead of raw 1M capacity, and shows calm inline `⟳ auto` (`85%–99%`) / `⟳ compact` (`>= 100%`) cues instead of an alarmist `⚠️ /compact` warning.
+- **`agy 1.5.x–1.6.1` runtime signals**: running subagent / background task / queued prompt counters (`sub:N`, `bg:N`, `q:N`, toggle `showTasks`), sandbox badge (`[sbx]`), Vim mode pill (`[NOR]`/`[INS]`/`[VIS]`/`[V-L]`), tool confirmation highlight (`!` + `confirm`), error lead glyph (`✕`), non-git VCS fallback (`jj`/`hg` via `payload.vcs`), opt-in session spend (`showCost: false`), and `agy-guardian` health badge (`showHealth: true`).
+- **Quota protocol updates**: skips `disabled: true` buckets and supports count-based `remaining_amount` fallback.
+
+### Changed
+
+- **Visual polish & smarter folding**: spinner/status glyph attaches directly to the model badge (`◐ [Gemini Neon · XH]`) with a subtle effort accent; secondary quota renders in its own segment (`│ 3p5h ...`) and folds *before* primary session details; badges fold before context token counts so medium-width terminals (140–160 cols) keep `(247k/512k · ⚡94%)`.
+
+### Fixed
+
+- `stripEffort()` and `fmtEffort()` now recognize `XHigh`, `Extra`, and `None`, preventing duplicate `[Gemini Neon (XHigh) · XHIGH]` badges while preserving non-effort parentheticals like `Orchestrator (Neon)`.
+- `selectQuotaFamily()` now recognizes `Orchestrator`, `Neon`, `Carbon`, `Helium`, `Hydrogen`, and `Argon` (using both `display_name` and `model.id`), so Orchestrator models lead with Gemini quota instead of falling through to `3p`.
+
 ## [0.2.9] - 2026-11-01
 
 ### Added

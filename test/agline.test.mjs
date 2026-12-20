@@ -23,7 +23,12 @@ const {
   stripEffort,
   fmtEffort,
   fmtTokens,
+  resolveContextCeiling,
   fmtMode,
+  fmtTasks,
+  fmtVim,
+  fmtCost,
+  readGuardianHealth,
   gitInfo,
   vlen,
   truncateAnsi,
@@ -58,11 +63,27 @@ test('sanitize strips ESC, newlines and bidi/isolate controls', () => {
 test('stripEffort removes known effort suffixes only', () => {
   assert.equal(stripEffort('Gemini 4 Argon (High)'), 'Gemini 4 Argon');
   assert.equal(stripEffort('Gemini 4 Argon (medium)'), 'Gemini 4 Argon');
+  assert.equal(stripEffort('Gemini Neon (XHigh)'), 'Gemini Neon');
+  assert.equal(stripEffort('Gemini Helium (Extra)'), 'Gemini Helium');
+  assert.equal(stripEffort('Gemini Hydrogen (None)'), 'Gemini Hydrogen');
+  assert.equal(stripEffort('Orchestrator (Neon)'), 'Orchestrator (Neon)'); // model variant, not effort
   assert.equal(stripEffort('Claude Opus (MAX)'), 'Claude Opus');
   assert.equal(stripEffort('Claude Opus (Min)'), 'Claude Opus');
   assert.equal(stripEffort('Model (Beta)'), 'Model (Beta)'); // not an effort word
   assert.equal(stripEffort('Model (High) (Beta)'), 'Model (High) (Beta)'); // not trailing
   assert.equal(stripEffort('(High)'), '(High)'); // never strip to empty
+});
+
+test('fmtEffort handles xhigh / extra / none alongside standard levels', () => {
+  assert.equal(fmtEffort({ effort: 'xhigh' }), 'XH');
+  assert.equal(fmtEffort({ effort: 'extra' }), 'XH');
+  assert.equal(fmtEffort({ effort: 'high' }), 'H');
+  assert.equal(fmtEffort({ effort: 'medium' }), 'M');
+  assert.equal(fmtEffort({ effort: 'low' }), 'L');
+  assert.equal(fmtEffort({ effort: 'max' }), 'MAX');
+  assert.equal(fmtEffort({ effort: 'min' }), 'MIN');
+  assert.equal(fmtEffort({ effort: 'none' }), null);
+  assert.equal(fmtEffort({}), null);
 });
 
 // ---------- width / truncation ----------
@@ -1013,4 +1034,226 @@ test('corrupt settings.json: install also refuses to overwrite', () => {
   assert.equal(r.status, 1, 'hard refusal');
   assert.ok(r.stderr.includes('not valid JSON'));
   assert.equal(fs.readFileSync(settingsPathOf(home), 'utf8'), 'garbage{', 'file untouched');
+});
+
+// ---------- agy-guardian health badge ----------
+const guardianHealthFile = path.join(tmpHome, '.config', 'agy-guardian', 'health.json');
+function writeGuardianHealth(sessions) {
+  fs.mkdirSync(path.dirname(guardianHealthFile), { recursive: true });
+  fs.writeFileSync(guardianHealthFile, JSON.stringify({ version: 1, sessions }, null, 2));
+}
+
+test('agy-guardian health badge: ok / warn / critical / 400 / stale / toggle', () => {
+  const now = Date.now();
+  writeGuardianHealth({
+    'sess-short': { level: 'ok', action: 'ok', steps: 20, updatedAt: now },
+    'sess-mid': { level: 'ok', action: 'ok', steps: 140, updatedAt: now },
+    'sess-warn': { level: 'warn', action: 'compact', steps: 320, updatedAt: now },
+    'sess-crit': { level: 'critical', action: 'handoff', steps: 520, updatedAt: now },
+    'sess-400': { level: 'critical', action: 'handoff', steps: 745, error400Count: 2, updatedAt: now },
+    'sess-stale': { level: 'critical', action: 'handoff', steps: 600, updatedAt: now - 30 * 3600 * 1000 },
+  });
+
+  const base = (sid, pct = 40, width = 140) => ({
+    session_id: sid,
+    model: { display_name: 'Gemini 4 Neon' },
+    cwd: tmpHome,
+    terminal_width: width,
+    context_window: { used_percentage: pct, context_window_size: 200000 },
+  });
+
+  const shortOut = stripAnsi(render(base('sess-short')));
+  assert.ok(!shortOut.includes('20s'), 'short ok session stays clean');
+
+  const midOut = stripAnsi(render(base('sess-mid')));
+  assert.ok(midOut.includes('140s'), `expected 140s in ${midOut}`);
+
+  // warn supersedes duplicate contextCritical /compact badge
+  const warnOut = stripAnsi(render(base('sess-warn', 90)));
+  assert.ok(warnOut.includes('⚠️ 320s · /compact'), `expected warn badge in ${warnOut}`);
+  assert.equal((warnOut.match(/\/compact/g) || []).length, 1, 'no duplicate /compact');
+
+  // critical shows /handoff instead of /compact even at high context %
+  const critOut = stripAnsi(render(base('sess-crit', 92)));
+  assert.ok(critOut.includes('⚠️ 520s · /handoff'), `expected critical handoff in ${critOut}`);
+  assert.ok(!critOut.includes('/compact'), 'critical should not suggest /compact');
+
+  // 400 error shows 400 · /new
+  const err400Out = stripAnsi(render(base('sess-400', 92)));
+  assert.ok(err400Out.includes('⚠️ 400 · /new'), `expected 400 badge in ${err400Out}`);
+
+  // stale entry (>24h) ignored
+  assert.equal(readGuardianHealth('sess-stale'), null);
+
+  // narrow width drops steps (dropExtras) while keeping the critical /handoff badge
+  const narrowCrit = stripAnsi(render(base('sess-crit', 40, 82)));
+  assert.ok(narrowCrit.includes('⚠️ /handoff'), `narrow critical keeps /handoff: ${narrowCrit}`);
+  assert.ok(!narrowCrit.includes('520s'), `narrow critical drops 520s: ${narrowCrit}`);
+
+  // clean up so later tests see a pristine home
+  fs.rmSync(path.dirname(guardianHealthFile), { recursive: true, force: true });
+});
+
+// ---------- agy 1.5.30–1.6.1 protocol adaptations ----------
+test('resolveContextCeiling infers auto-compaction ceiling and snaps near-raw windows', () => {
+  // Real agy 1.6.1 payload: 247,198 / 48.280859375% = 512,000 exact on 1M raw window
+  assert.equal(resolveContextCeiling(247198, 48.280859375, 1048576), 512000);
+  // Custom AGY_CLI_AUTO_COMPACT_OVERRIDE=300K
+  assert.equal(resolveContextCeiling(150000, 50, 1048576), 300000);
+  // Legacy <= 1.5.29 where used_percentage is against raw 1M capacity -> snaps to raw
+  assert.equal(resolveContextCeiling(471859, 45, 1048576), 1048576);
+  // Zero/missing falls back to rawLimit
+  assert.equal(resolveContextCeiling(0, 0, 1048576), 1048576);
+  assert.equal(resolveContextCeiling(10000, 0, 200000), 200000);
+});
+
+test('agy 1.6.x ceiling-aligned context: used/ceiling label, accurate ETA, calm auto-compact cues, and XHigh badge', () => {
+  const stateDir = path.join(tmpHome, '.config', 'agline');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const now = Date.now();
+  // Grew 40,000 tokens over 2 min = 20,000 tok/min.
+  // At 471,040 / 512,000 (92%), remaining to auto-compact is 40,960 -> ETA ~2m (NOT ~29m against 1M!)
+  fs.writeFileSync(
+    path.join(stateDir, 'burn-state.json'),
+    JSON.stringify({
+      samples: [],
+      sessions: {
+        'sess-161-92': [
+          { t: now - 120000, used: 431040, out: 10000 },
+          { t: now - 5000, used: 471040, out: 11000 },
+        ],
+        'sess-161-102': [
+          { t: now - 120000, used: 482240, out: 10000 },
+          { t: now - 5000, used: 522240, out: 11000 },
+        ],
+      },
+    })
+  );
+
+  const line92 = stripAnsi(
+    render({
+      ...fixedPayloadBoth(220),
+      session_id: 'sess-161-92',
+      agent_state: 'working',
+      model: { id: 'Gemini Neon (XHigh)', display_name: 'Gemini Neon (XHigh)', effort: 'xhigh' },
+      context_window: {
+        total_input_tokens: 471040,
+        total_output_tokens: 11000,
+        context_window_size: 1048576,
+        used_percentage: 92,
+        remaining_percentage: 8,
+        current_usage: { input_tokens: 10000, cache_read_input_tokens: 461040, output_tokens: 500 },
+      },
+    })
+  );
+  assert.ok(line92.includes('[Gemini Neon · XH]'), `XHigh deduplicated:\n${line92}`);
+  assert.ok(!line92.includes('(XHigh)'), `no duplicate (XHigh):\n${line92}`);
+  assert.ok(line92.includes('92% (471k/512k · ⚡98%) ⟳ auto'), `ceiling-aligned context + calm cue:\n${line92}`);
+  assert.ok(!line92.includes('⚠️ /compact'), `no alarmist manual warning:\n${line92}`);
+  assert.ok(line92.includes('ETA 2m'), `ETA computed to 512k ceiling (~2m), not 1M:\n${line92}`);
+
+  const line102 = stripAnsi(
+    render({
+      ...fixedPayloadBoth(220),
+      session_id: 'sess-161-102',
+      agent_state: 'working',
+      model: { id: 'Gemini Neon (XHigh)', display_name: 'Gemini Neon (XHigh)', effort: 'xhigh' },
+      context_window: {
+        total_input_tokens: 522240,
+        total_output_tokens: 11000,
+        context_window_size: 1048576,
+        used_percentage: 102,
+        remaining_percentage: 0,
+      },
+    })
+  );
+  assert.ok(line102.includes('102% (522k/512k) ⟳ compact'), `past-ceiling imminent compact cue:\n${line102}`);
+  assert.ok(!line102.includes('ETA'), `no bogus ETA once past auto-compaction ceiling:\n${line102}`);
+});
+
+test('Orchestrator and Gemini family names select gemini quota; disabled buckets skipped; remaining_amount supported', () => {
+  const fams = quotaFamilies({
+    'gemini-5h': { remaining_fraction: 0.88 },
+    'gemini-weekly': { remaining_fraction: 0.85 },
+    '3p-5h': { remaining_fraction: 1.0 },
+    '3p-weekly': { remaining_fraction: 0.15 },
+  });
+  assert.equal(selectQuotaFamily('Orchestrator (Neon)', fams), 'gemini');
+  assert.equal(selectQuotaFamily('Orchestrator (Carbon)', fams), 'gemini');
+  assert.equal(selectQuotaFamily('Helium', fams), 'gemini');
+  assert.equal(selectQuotaFamily('Claude Opus 5.5', fams), '3p');
+
+  // Disabled bucket skipped by quotaFamilies and quotaBlock
+  const withDisabled = quotaFamilies({
+    'gemini-5h': { remaining_fraction: 0.5, disabled: true },
+    '3p-5h': { remaining_fraction: 0.6 },
+  });
+  assert.equal(withDisabled.has('gemini'), false);
+  assert.equal(selectQuotaFamily('Gemini Neon', withDisabled), '3p');
+  assert.equal(quotaBlock({ remaining_fraction: 0.5, disabled: true }, '5h', DEFAULTS, {}), null);
+
+  // Count-based remaining_amount fallback
+  const amtBlk = stripAnsi(quotaBlock({ remaining_amount: 12500, reset_in_seconds: 3600 }, '5h', DEFAULTS, {}));
+  assert.equal(amtBlk, '5h 13k · 1h');
+});
+
+test('agy 1.5.x–1.6.1 runtime signals: subagents, tasks, queue, sandbox, confirm, error, vim, vcs fallback, cost', () => {
+  assert.deepEqual(
+    fmtTasks({
+      subagents: [{ status: 'running' }, { status: 'completed' }, { status: 'running' }],
+      task_count: 3,
+      pending_input_count: 2,
+      sandbox: { enabled: true },
+      tool_confirmation_pending: true,
+    }),
+    { sub: 'sub:2', bg: 'bg:3', queued: 'q:2', sandbox: true, confirm: true }
+  );
+  assert.equal(fmtVim({ vim: { mode: 'VISUAL LINE' } }), 'V-L');
+  assert.equal(fmtCost({ total_usd: 0.4213 }), '$0.42');
+  assert.equal(fmtCost({ total_usd: 0.0042 }), '$0.004');
+  assert.equal(fmtCost({ total_usd: 0 }), null);
+
+  const line = stripAnsi(
+    render({
+      ...fixedPayload(220),
+      agent_state: 'working',
+      sandbox: { enabled: true },
+      tool_confirmation_pending: true,
+      vim: { mode: 'NORMAL' },
+      subagents: [{ name: 'w1', status: 'running' }],
+      task_count: 2,
+      pending_input_count: 1,
+      vcs: { type: 'jj', branch: 'feat-x', dirty: true },
+    })
+  );
+  assert.ok(line.startsWith('! [Gemini 4 Argon]'), `confirm lead glyph:\n${line}`);
+  assert.ok(line.includes('jj:(feat-x*)'), `non-git VCS fallback:\n${line}`);
+  assert.ok(line.includes('[sbx]'), `sandbox badge:\n${line}`);
+  assert.ok(line.includes('[NOR]'), `vim badge:\n${line}`);
+  assert.ok(line.includes('sub:1 bg:2 q:1'), `task counters:\n${line}`);
+  assert.ok(line.includes('│ confirm │'), `confirm segment:\n${line}`);
+
+  const errLine = stripAnsi(render({ ...fixedPayload(140), agent_state: 'error' }));
+  assert.ok(errLine.startsWith('✕ [Gemini 4 Argon]'), `error lead glyph:\n${errLine}`);
+});
+
+test('two-step folding keeps context tokens on medium-width terminals (140-160 cols)', () => {
+  const line145 = stripAnsi(
+    render({
+      ...fixedPayloadBoth(145),
+      session_id: 'sess-fold-145',
+      agent_state: 'working',
+      model: { id: 'Gemini Neon (XHigh)', display_name: 'Gemini Neon (XHigh)', effort: 'xhigh' },
+      cycle_mode: 'accept-edits',
+      context_window: {
+        total_input_tokens: 247198,
+        total_output_tokens: 50695,
+        context_window_size: 1048576,
+        used_percentage: 48.280859375,
+        current_usage: { input_tokens: 15706, cache_read_input_tokens: 248878, output_tokens: 1085 },
+      },
+    })
+  );
+  assert.ok(!line145.includes('3p5h'), `secondary quota folded first:\n${line145}`);
+  assert.ok(line145.includes('(247k/512k · ⚡94%)'), `context tokens/ceiling survive at width 145:\n${line145}`);
 });

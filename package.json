@@ -1,7 +1,7 @@
 {
   "name": "@sqwlly/agline",
-  "version": "0.2.9",
-  "description": "Single-line, zero-dependency statusline HUD for Google Antigravity CLI (1.4.3+ protocol)",
+  "version": "0.3.0",
+  "description": "Single-line, zero-dependency statusline HUD for Google Antigravity CLI (1.4.3–1.6.x protocol)",
   "type": "module",
   "bin": {
     "agline": "agline.mjs"
