@@ -3,6 +3,12 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-21
+
+### Fixed
+
+- Replaced the Supplemental Arrows-A glyph `⟳` (`U+27F3`, missing in many standard monospace terminal fonts and rendering as tofu) with plain ASCII `auto-compact` / `compacting` cues, and replaced `✕` (`U+2715`) with universal Latin-1 `×` (`U+00D7`).
+
 ## [0.5.0] - 2026-12-21
 
 ### Changed

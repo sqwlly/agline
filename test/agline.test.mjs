@@ -1155,7 +1155,7 @@ test('agy 1.6.x ceiling-aligned context: used/ceiling label, accurate ETA, calm 
   assert.ok(line92.includes('Gemini Neon · XH │'), `XHigh deduplicated:\n${line92}`);
   assert.ok(!line92.includes('(XHigh)'), `no duplicate (XHigh):\n${line92}`);
   assert.ok(line92.includes('92% 471k/512k · ⚡98% · ~2m'), `ceiling-aligned context + accurate ETA:\n${line92}`);
-  assert.ok(line92.includes('⟳ auto'), `calm auto-compact cue:\n${line92}`);
+  assert.ok(line92.includes('auto-compact'), `calm auto-compact cue:\n${line92}`);
   assert.ok(!line92.includes('⚠️ /compact'), `no alarmist manual warning:\n${line92}`);
 
   const line102 = stripAnsi(
@@ -1174,7 +1174,7 @@ test('agy 1.6.x ceiling-aligned context: used/ceiling label, accurate ETA, calm 
     })
   );
   assert.ok(line102.includes('102% 522k/512k'), `past-ceiling ratio:\n${line102}`);
-  assert.ok(line102.includes('⟳ compact'), `past-ceiling imminent compact cue:\n${line102}`);
+  assert.ok(line102.includes('compacting'), `past-ceiling imminent compact cue:\n${line102}`);
   assert.ok(!line102.includes('~'), `no bogus ETA once past auto-compaction ceiling:\n${line102}`);
 });
 
@@ -1246,7 +1246,7 @@ test('agy 1.5.x–1.6.1 runtime signals: subagents, tasks, queue, sandbox, confi
   assert.ok(line.includes('│ confirm │'), `confirm segment:\n${line}`);
 
   const errLine = stripAnsi(render({ ...fixedPayload(140), agent_state: 'error' }));
-  assert.ok(errLine.startsWith('✕ Gemini 4 Argon │'), `error lead glyph:\n${errLine}`);
+  assert.ok(errLine.startsWith('× Gemini 4 Argon │'), `error lead glyph:\n${errLine}`);
 });
 
 test('full v0.5.0 line fits cleanly in 140 cols without losing context tokens or secondary quota', () => {
@@ -1432,9 +1432,9 @@ test('CLI subcommands: preview, theme, config, and install live preview work end
 
   const p = runCli(home, ['preview', '--width', '140']);
   assert.equal(p.status, 0, p.stderr);
-  assert.ok(p.stdout.includes('agline 0.5.0 preview'), p.stdout);
+  assert.ok(p.stdout.includes('agline 0.5.1 preview'), p.stdout);
   assert.ok(p.stdout.includes('247k/512k'), p.stdout);
-  assert.ok(p.stdout.includes('⟳ auto'), p.stdout);
+  assert.ok(p.stdout.includes('auto-compact'), p.stdout);
   assert.ok(p.stdout.includes('●2'), p.stdout);
   assert.ok(p.stdout.includes('3p 100%/15%'), p.stdout);
 

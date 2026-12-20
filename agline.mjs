@@ -10,7 +10,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.5.0';
+const VERSION = '0.5.1';
 
 const HOME = os.homedir();
 const CONFIG_DIR = path.join(HOME, '.config', 'agline');
@@ -1044,7 +1044,7 @@ function buildLine(p, cfg, opts, fx) {
   if (fx.tasks?.confirm) {
     lead = `${th.confirm('!')} `;
   } else if (state === 'error') {
-    lead = `${th.err('✕')} `;
+    lead = `${th.err('×')} `;
   } else if (active) {
     const frames = ['◐', '◓', '◑', '◒'];
     const tick = typeof fx.spinnerFrame === 'number' ? fx.spinnerFrame : Math.floor(Date.now() / 150);
@@ -1114,7 +1114,8 @@ function buildLine(p, cfg, opts, fx) {
 
   if (!guardianAlert && fx.pct >= cfg.contextCritical) {
     if (fx.ceilingAligned) {
-      ctxSeg += fx.pct >= 100 ? ` ${th.cueBold('⟳ compact')}` : ` ${th.cue('⟳ auto')}`;
+      const cue = fx.pct >= 100 ? th.cueBold('compacting') : th.cue('auto-compact');
+      ctxSeg += telemetry.length ? ` ${th.muted('·')} ${cue}` : ` ${cue}`;
     } else {
       ctxSeg += ` ${th.cueBold('⚠️ /compact')}`;
     }

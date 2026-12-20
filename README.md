@@ -17,11 +17,11 @@ Inspired by agy-hud (MIT) by AllenMuu — built for Antigravity CLI `1.4.3`–`1
 
 Designed around **4 clean visual zones** (~135 cols full-width, fitting standard 140-col split panes without folding) and a **single hero progress bar** for Context:
 
-- **Identity**: activity glyph (`◐ ◓ ◑ ◒` working, `!` confirming, `✕` error) + model name + subtle effort accent (`· XH` / `H` / `M` / `L` / `MAX` / `MIN`, deduplicating trailing `(XHigh)` / `(High)` / `(Extra)` while keeping variants like `Orchestrator (Neon)`)
+- **Identity**: activity glyph (`◐ ◓ ◑ ◒` working, `!` confirming, `×` error) + model name + subtle effort accent (`· XH` / `H` / `M` / `L` / `MAX` / `MIN`, deduplicating trailing `(XHigh)` / `(High)` / `(Extra)` while keeping variants like `Orchestrator (Neon)`)
 - **Workspace & VCS**: bold workspace name + branch (`main*`, `⇅` when diverged from `origin`, `jj:`/`hg:` prefix for non-git VCS via `payload.vcs`). Prefers `vcs.dirty` from `agy` when present, falling back to pure filesystem `.git` reads (walking up from cwd and `workspace.project_dir`, resolving linked worktrees via `commondir`)
 - **Mode & runtime signals**: `auto-edit` / `auto` / `plan`, `sbx` when sandboxed, Vim mode (`NOR`/`INS`/`VIS`/`V-L`), `art:5`, live counters (`sub:N`, `bg:N`, `q:N`), `confirm` when waiting on approval, and cross-session `needs_you` (`●N`)
 - **Context (the single hero bar)**: 8-step `smooth` bar by default (`████▉░░░░░`, or `blocks` `▰▱` / `dots` `●○`) + bold percentage + unified telemetry (`247k/512k · ⚡94% · ~18m · 1.2k/s`):
-  - Infers the active auto-compaction ceiling on `agy >= 1.5.30` (`512k` or `AGY_CLI_AUTO_COMPACT_OVERRIDE`), aligning `~ETA` to compaction and showing calm inline `⟳ auto` (`85%–99%`) / `⟳ compact` (`>= 100%`) cues
+  - Infers the active auto-compaction ceiling on `agy >= 1.5.30` (`512k` or `AGY_CLI_AUTO_COMPACT_OVERRIDE`), aligning `~ETA` to compaction and showing calm inline `auto-compact` (`85%–99%`) / `compacting` (`>= 100%`) cues
   - Live `tok/s` burst throughput from lock-free per-session files (`~/.config/agline/sessions/<session_id>.json`), decaying smoothly while working
   - Cache-hit percent (`⚡94%`, highlighted yellow when `<40%`)
 - **Quota**: color-coded percentages with parenthesized reset countdowns (`5h 89%(3h48m) · Wk 87%(6d6h)` — zero countdown ambiguity, skipping `disabled` buckets, supporting `remaining_amount`). First-party Gemini / Orchestrator models lead with `gemini`; third-party models lead with `3p`. The secondary family compacts to `3p 100%/15%` (or `G 89%/87%`) so low bottlenecks jump out in bold red without noisy micro-bars
@@ -36,7 +36,7 @@ Segments fold progressively to fit any terminal width (down to 80 cols while kee
 
 | Capability | Built-in `usageIndicators` | `agline` |
 | --- | --- | --- |
-| Auto-compact ceiling visibility | Percentage only (`ctx 48%`) | Percentage + exact ratio (`247k/512k`) + `⟳ auto` / `⟳ compact` |
+| Auto-compact ceiling visibility | Percentage only (`ctx 48%`) | Percentage + exact ratio (`247k/512k`) + `auto-compact` / `compacting` |
 | Prompt cache hit rate | — | Live `⚡94%` (flags cache collapse `<40%`) |
 | Live throughput & time to compact | — | Real-time `tok/s` + ceiling-aligned `ETA` |
 | Dual quota visibility | Active model family only | Primary `5h`/`Wk` + secondary `3p`/`G` family side-by-side |
@@ -162,7 +162,7 @@ Windows (win32) is supported on a best-effort basis — it is implemented and un
 - `barStyle` — Context hero bar glyphs: `smooth` (default, 8-step `▏▎▍▌▋▊▉█` / `░`), `blocks` (`▰▱`), `dots` (`●○`)
 - `barWidth` — cells in the Context progress bar
 - `maxWidth` — hard cap for the rendered line; `null` uses `terminal_width` from the payload (fallback 80), minus 2, floor 40
-- `contextWarning` / `contextCritical` — percent thresholds for yellow / red (and inline `⟳ auto` / `⚠️ /compact` cues)
+- `contextWarning` / `contextCritical` — percent thresholds for yellow / red (and inline `auto-compact` / `⚠️ /compact` cues)
 - `burnWindowMs` — burst window in milliseconds for the live `/s` throughput measurement (`0..120000`)
 - `showEta` / `showBurnRate` / `showQuota` / `showGit` / `showEffort` / `showContextTokens` / `showMode` / `showTasks` / `showCost` / `showHealth` — segment toggles
 - `showSecondaryQuota` — also show the *other* quota family in compact ratio form (`3p 100%/15%` while on Gemini, `G 89%/87%` while on a third-party model)
