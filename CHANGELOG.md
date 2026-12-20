@@ -3,6 +3,22 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-21
+
+### Removed (Radical Simplification)
+
+- **100% stateless, zero-I/O rendering**: removed the entire ETA / burn-rate disk-sampling engine (`showEta`, `showBurnRate`, `burnWindowMs`, `~/.config/agline/sessions/*.json`, `burn-state.json`). Every number on the statusline is now a direct, factual measurement from `agy` with zero disk writes per frame and zero ambiguous durations.
+- **Removed phantom, private-plugin, and cryptic/redundant badges**:
+  - Removed `needs_you` (`●N`, not emitted by `agy`'s `StatusLineData` protocol).
+  - Removed hardcoded `agy-guardian` / `health.json` coupling (`showHealth`, `AGLINE_HEALTH_FILE`).
+  - Removed cryptic/TUI-duplicated workspace badges (`bg:N`, `q:N`, `confirm`, `sbx`, `sub:N`, `art:N`, Vim mode, and permission mode) — `agy` already renders approvals, queued prompts, tasks, and modes natively around the input box.
+  - Removed `showCost`, `barStyle: "dots"`, and micro toggles (`showEffort`, `showContextTokens`, `showMode`, `showTasks`), slimming configuration from 18 keys down to **9 focused keys** (legacy keys in existing `config.json` files remain silently tolerated so `agline doctor` stays green).
+
+### Changed
+
+- Full-width statusline now fits comfortably in **~108 columns** without folding, leaving every single zone immediately self-explanatory with zero README lookup:
+  `◐ Gemini Neon · XH │ veyra main* │ ━━━━━───── 48% 247k/512k · ⚡94% │ 5h 89%(3h48m) · Wk 87%(6d6h) │ 3p 100%/15%`
+
 ## [0.5.3] - 2026-12-21
 
 ### Fixed

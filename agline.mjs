@@ -10,19 +10,11 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.5.3';
+const VERSION = '0.6.0';
 
 const HOME = os.homedir();
 const CONFIG_DIR = path.join(HOME, '.config', 'agline');
 const CONFIG_PATH = path.join(CONFIG_DIR, 'config.json');
-const BURN_PATH = path.join(CONFIG_DIR, 'burn-state.json');
-const SESSIONS_DIR = path.join(CONFIG_DIR, 'sessions');
-const SESSION_GC_STAMP = path.join(SESSIONS_DIR, '.gc-stamp');
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const SESSION_GC_INTERVAL_MS = 6 * 60 * 60 * 1000;
-const AGLINE_HEALTH_PATH = path.join(CONFIG_DIR, 'health.json');
-const GUARDIAN_HEALTH_PATH = path.join(HOME, '.config', 'agy-guardian', 'health.json');
-const GUARDIAN_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const NPM_REGISTRY_URL = 'https://registry.npmjs.org/@sqwlly/agline/latest';
 
 const STDIN_MAX_BYTES = 1024 * 1024;
@@ -30,7 +22,7 @@ const STDIN_OVERALL_MS = 2000;
 const STDIN_IDLE_MS = 100;
 
 const THEMES = ['auto', 'dark', 'light', 'tokyo', 'mono'];
-const BAR_STYLES = ['line', 'blocks', 'smooth', 'dots'];
+const BAR_STYLES = ['line', 'blocks', 'smooth'];
 
 const DEFAULTS = {
   theme: 'auto',
@@ -39,19 +31,26 @@ const DEFAULTS = {
   maxWidth: null,
   contextWarning: 70,
   contextCritical: 85,
-  burnWindowMs: 2500,
-  showEta: true,
-  showBurnRate: false,
   showQuota: true,
   showSecondaryQuota: true,
   showGit: true,
-  showEffort: true,
-  showContextTokens: true,
-  showMode: true,
-  showTasks: true,
-  showCost: false,
-  showHealth: true,
 };
+
+// Keys removed in earlier versions — tolerated silently in pre-0.6 config.json
+// so upgrading never breaks `agline doctor`.
+const LEGACY_CONFIG_KEYS = new Set([
+  'quotaBarWidth',
+  'showStreak',
+  'burnWindowMs',
+  'showEta',
+  'showBurnRate',
+  'showHealth',
+  'showCost',
+  'showEffort',
+  'showContextTokens',
+  'showMode',
+  'showTasks',
+]);
 
 // ---------- ANSI & Theme Engine (hand-rolled, NO_COLOR aware) ----------
 const NO_COLOR = !!process.env.NO_COLOR;
@@ -85,11 +84,6 @@ function resolveTheme(name = 'auto', { env = process.env, forceTruecolor = false
       ws: bold,
       vcs: plain,
       dirty: bold,
-      mode: dim,
-      sandbox: dim,
-      vim: dim,
-      sub: plain,
-      confirm: bold,
       err: bold,
       spin: plain,
       ok: plain,
@@ -103,7 +97,6 @@ function resolveTheme(name = 'auto', { env = process.env, forceTruecolor = false
       muted: dim,
       sep: dim,
       amt: bold,
-      needsYou: bold,
       barFg: null,
       barTrackBg: null,
     };
@@ -117,11 +110,6 @@ function resolveTheme(name = 'auto', { env = process.env, forceTruecolor = false
       ws: (t) => rgb(192, 202, 245, t, true), // #c0caf5
       vcs: (t) => rgb(187, 154, 247, t), // #bb9af7
       dirty: (t) => rgb(224, 175, 104, t, true), // #e0af68
-      mode: (t) => rgb(224, 175, 104, t), // #e0af68
-      sandbox: (t) => rgb(158, 206, 106, t), // #9ece6a
-      vim: (t) => rgb(187, 154, 247, t), // #bb9af7
-      sub: (t) => rgb(125, 207, 255, t), // #7dcfff
-      confirm: (t) => rgb(255, 158, 100, t, true), // #ff9e64
       err: (t) => rgb(247, 118, 142, t, true), // #f7768e
       spin: (t) => rgb(224, 175, 104, t), // #e0af68
       ok: (t) => rgb(158, 206, 106, t), // #9ece6a
@@ -135,7 +123,6 @@ function resolveTheme(name = 'auto', { env = process.env, forceTruecolor = false
       muted: (t) => rgb(120, 124, 153, t), // #787c99
       sep: (t) => rgb(86, 95, 137, t), // #565f89
       amt: (t) => rgb(125, 207, 255, t, true),
-      needsYou: (t) => rgb(255, 158, 100, t, true),
       barFg: { ok: '38;2;158;206;106', warn: '38;2;224;175;104', crit: '38;2;247;118;142' },
       barTrackBg: '48;2;47;53;73', // #2f3549 seamless track rail
     };
@@ -149,11 +136,6 @@ function resolveTheme(name = 'auto', { env = process.env, forceTruecolor = false
       ws: (t) => esc('1;97', t),
       vcs: (t) => esc('35', t),
       dirty: (t) => esc('93', t),
-      mode: (t) => esc('33', t),
-      sandbox: (t) => esc('32', t),
-      vim: (t) => esc('35', t),
-      sub: (t) => esc('36', t),
-      confirm: (t) => esc('1;93', t),
       err: (t) => esc('1;31', t),
       spin: (t) => esc('93', t),
       ok: (t) => esc('32', t),
@@ -167,7 +149,6 @@ function resolveTheme(name = 'auto', { env = process.env, forceTruecolor = false
       muted: dim,
       sep: gray,
       amt: (t) => esc('1;36', t),
-      needsYou: (t) => esc('1;93', t),
       barFg: { ok: '32', warn: '33', crit: '31' },
       barTrackBg: '48;5;238',
     };
@@ -181,11 +162,6 @@ function resolveTheme(name = 'auto', { env = process.env, forceTruecolor = false
       ws: (t) => esc('1', t),
       vcs: (t) => esc('35', t),
       dirty: (t) => esc('1;31', t),
-      mode: (t) => esc('34', t),
-      sandbox: (t) => esc('32', t),
-      vim: (t) => esc('35', t),
-      sub: (t) => esc('36', t),
-      confirm: (t) => esc('1;31', t),
       err: (t) => esc('1;31', t),
       spin: (t) => esc('34', t),
       ok: (t) => esc('32', t),
@@ -199,7 +175,6 @@ function resolveTheme(name = 'auto', { env = process.env, forceTruecolor = false
       muted: dim,
       sep: dim,
       amt: (t) => esc('1;34', t),
-      needsYou: (t) => esc('1;31', t),
       barFg: { ok: '32', warn: '33', crit: '31' },
       barTrackBg: '48;5;252',
     };
@@ -214,11 +189,6 @@ function resolveTheme(name = 'auto', { env = process.env, forceTruecolor = false
     ws: (t) => esc('1', t),
     vcs: (t) => esc('35', t),
     dirty: (t) => esc('1;33', t),
-    mode: (t) => esc('33', t),
-    sandbox: (t) => esc('32', t),
-    vim: (t) => esc('35', t),
-    sub: (t) => esc('36', t),
-    confirm: (t) => esc('1;33', t),
     err: (t) => esc('1;31', t),
     spin: (t) => esc('33', t),
     ok: (t) => esc('32', t),
@@ -232,7 +202,6 @@ function resolveTheme(name = 'auto', { env = process.env, forceTruecolor = false
     muted: dim,
     sep: dim,
     amt: (t) => esc('1;36', t),
-    needsYou: (t) => esc('1;33', t),
     barFg: null,
     barTrackBg: null,
   };
@@ -435,17 +404,6 @@ function readJson(file, fallback) {
   }
 }
 
-function writeJson(file, obj) {
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(obj));
-    fs.renameSync(tmp, file);
-  } catch {
-    /* never throw */
-  }
-}
-
 function loadConfig() {
   const cfg = readJson(CONFIG_PATH, {});
   const out = { ...DEFAULTS };
@@ -460,7 +418,6 @@ function loadConfig() {
     barWidth: [1, 100],
     contextWarning: [0, 100],
     contextCritical: [0, 100],
-    burnWindowMs: [0, 120000],
   };
   for (const [k, [lo, hi]] of Object.entries(numeric)) {
     const v = cfg[k];
@@ -472,19 +429,7 @@ function loadConfig() {
     const v = Number(cfg.maxWidth);
     if (Number.isFinite(v) && v > 0) out.maxWidth = v;
   }
-  for (const k of [
-    'showEta',
-    'showBurnRate',
-    'showQuota',
-    'showSecondaryQuota',
-    'showGit',
-    'showEffort',
-    'showContextTokens',
-    'showMode',
-    'showTasks',
-    'showCost',
-    'showHealth',
-  ]) {
+  for (const k of ['showQuota', 'showSecondaryQuota', 'showGit']) {
     if (typeof cfg[k] === 'boolean') out[k] = cfg[k];
   }
   return out;
@@ -505,9 +450,6 @@ function bar(pct, width, style = 'line') {
   const filled = Math.round((clamped / 100) * width);
   if (style === 'blocks') {
     return { filled: '▰'.repeat(filled), empty: '▱'.repeat(width - filled) };
-  }
-  if (style === 'dots') {
-    return { filled: '●'.repeat(filled), empty: '○'.repeat(width - filled) };
   }
   // 'line' (default): Box Drawing heavy/light rail — zero mid-bar gap, universal font support.
   return { filled: '━'.repeat(filled), empty: '─'.repeat(width - filled) };
@@ -540,18 +482,6 @@ function renderBar(pct, width, style, level, th) {
   }
   const cb = bar(pct, width, style);
   return `${fillFn(cb.filled)}${th.muted(cb.empty)}`;
-}
-
-const ETA_CAP_MINS = 7 * 24 * 60;
-
-function fmtEta(mins) {
-  if (!Number.isFinite(mins) || mins < 0) return null;
-  if (mins > ETA_CAP_MINS) return '>7d';
-  if (mins < 1) return '<1m';
-  if (mins < 60) return `${Math.round(mins)}m`;
-  const h = Math.floor(mins / 60);
-  const m = Math.round(mins % 60);
-  return m === 0 ? `${h}h` : `${h}h${m}m`;
 }
 
 function fmtCountdown(ms) {
@@ -671,212 +601,6 @@ function gitInfo(dir, projectDir) {
   }
 }
 
-// ---------- ETA (burn rate) ----------
-const ETA_PUSH_MS = 10000; // at most one flat heartbeat sample every 10s
-const ETA_WINDOW_MS = 10 * 60 * 1000; // keep samples from the last 10 minutes
-const ETA_MIN_SPAN_MS = 60000; // need ≥60s of history before estimating ETA
-const RATE_WINDOW_MS = 60000; // max idle age before hiding live tok/s burn rate
-const RATE_BURST_MS = 2500; // instantaneous single-step window (merges only <2.5s sub-steps)
-const RATE_MIN_SPAN_MS = 1000; // merge prior step when the latest tick was a <1s debounce pair
-
-// Pure core: takes the previous samples and returns the ETA plus the updated
-// sample window. No I/O — the wrapper below owns persistence.
-function computeEtaFromSamples(
-  prevSamples,
-  used,
-  limit,
-  now,
-  agentState,
-  totalOut,
-  burstWindowMs = RATE_BURST_MS
-) {
-  if (!(limit > 0) || !(used >= 0)) return { eta: null, rate: null, samples: prevSamples };
-  const out = typeof totalOut === 'number' && Number.isFinite(totalOut) && totalOut >= 0 ? totalOut : null;
-  const isWorking = typeof agentState === 'string' && agentState !== '' && agentState !== 'idle';
-  const isIdle = agentState === 'idle';
-  const mkSample = (t, u, o, idle) => {
-    const s = o !== null ? { t, used: u, out: o } : { t, used: u };
-    if (idle) s.idle = true;
-    return s;
-  };
-  const hasOut = (s) => typeof s?.out === 'number';
-  const outGrewStep = (a, b) => hasOut(a) && hasOut(b) && b.out > a.out;
-  const stepGrew = (a, b) => b.used > a.used || outGrewStep(a, b);
-
-  let samples = Array.isArray(prevSamples)
-    ? prevSamples.filter(
-        (s) => s && typeof s.t === 'number' && Number.isFinite(s.t) && typeof s.used === 'number'
-      )
-    : [];
-
-  const last = samples[samples.length - 1];
-  if (
-    last &&
-    (used < 0.7 * last.used || (out !== null && typeof last.out === 'number' && out < last.out))
-  ) {
-    samples = []; // new session / compaction
-  }
-
-  const cur = samples[samples.length - 1];
-  const prev = samples[samples.length - 2];
-  const outGrew = out !== null && typeof cur?.out === 'number' && out > cur.out;
-  if (!cur) {
-    samples = [mkSample(now, used, out, isIdle)];
-  } else if (now > cur.t && (used > cur.used || outGrew)) {
-    samples = samples.concat(mkSample(now, used, out, isIdle));
-  } else if ((isWorking && cur.idle && now > cur.t) || now - cur.t >= RATE_WINDOW_MS) {
-    const next = mkSample(now, used, out ?? cur.out ?? null, isIdle);
-    if (prev && !stepGrew(prev, cur)) {
-      samples = samples.slice(0, -1).concat(next);
-    } else {
-      samples = samples.concat(next);
-    }
-  } else if (isIdle && !cur.idle) {
-    samples = samples.slice(0, -1).concat({ ...cur, idle: true });
-  }
-  samples = samples.filter(
-    (s, i) => now - s.t <= ETA_WINDOW_MS || (i === 0 && samples.length === 2 && samples[1].used === s.used)
-  );
-
-  if (samples.length < 2) return { eta: null, rate: null, samples };
-
-  // Output throughput (tok/s, opt-in via showBurnRate): measure ONLY genuine
-  // model output/thinking growth (`total_output_tokens`), never context input
-  // spikes from file reads or tool results, and hold the completed step's
-  // exact duration instead of artificially decaying it while waiting on tools.
-  let outEndIdx = samples.length - 1;
-  while (outEndIdx > 0 && !outGrewStep(samples[outEndIdx - 1], samples[outEndIdx])) outEndIdx--;
-  let crossedIdleBoundary = false;
-  if (outEndIdx > 0 && outEndIdx < samples.length - 1) {
-    for (let i = outEndIdx; i < samples.length - 1; i++) {
-      if (samples[i].idle) {
-        crossedIdleBoundary = true;
-        break;
-      }
-    }
-  }
-  let rate = null;
-  if (outEndIdx > 0 && !crossedIdleBoundary && now - samples[outEndIdx].t <= RATE_WINDOW_MS) {
-    const winMs =
-      typeof burstWindowMs === 'number' && Number.isFinite(burstWindowMs) && burstWindowMs >= 0
-        ? burstWindowMs
-        : RATE_BURST_MS;
-    const minSpanMs = Math.min(RATE_MIN_SPAN_MS, winMs);
-    let outStartIdx = outEndIdx - 1;
-    while (outStartIdx > 0 && !samples[outStartIdx].idle) {
-      const prevIsOut = outGrewStep(samples[outStartIdx - 1], samples[outStartIdx]);
-      const prevIsUsedOnly = !prevIsOut && samples[outStartIdx].used > samples[outStartIdx - 1].used;
-      const span = samples[outEndIdx].t - samples[outStartIdx].t;
-      const mergedSpan = samples[outEndIdx].t - samples[outStartIdx - 1].t;
-      if (prevIsOut && (mergedSpan <= winMs || span < minSpanMs)) {
-        outStartIdx--;
-      } else if (prevIsUsedOnly && span < minSpanMs) {
-        // Merge a <1s split `used`→`out` step-end tick pair emitted by agy.
-        outStartIdx--;
-      } else {
-        break;
-      }
-    }
-    const dOut = samples[outEndIdx].out - samples[outStartIdx].out;
-    const burstMs = samples[outEndIdx].t - samples[outStartIdx].t;
-    if (dOut > 0 && burstMs > 0) {
-      rate = (dOut / Math.max(burstMs, 1000)) * 60000; // output tokens per minute
-    }
-  }
-
-  const first = samples.find((s) => now - s.t <= ETA_WINDOW_MS) || samples[0];
-  const lastS = samples[samples.length - 1];
-  const dtMin = (lastS.t - first.t) / 60000;
-  const dUsed = lastS.used - first.used;
-  if (lastS.t - first.t < ETA_MIN_SPAN_MS || dUsed <= 0) return { eta: null, rate, samples };
-  const etaRate = dUsed / dtMin; // tokens per minute over the 10m window
-  const remaining = limit - used;
-  const eta = remaining > 0 ? fmtEta(remaining / etaRate) : null;
-  return { eta, rate, samples };
-}
-
-function sessionBurnPath(sid) {
-  const safe = String(sid).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'default';
-  return path.join(SESSIONS_DIR, `${safe}.json`);
-}
-
-function maybePruneSessions(now) {
-  try {
-    let lastGc = 0;
-    try {
-      lastGc = fs.statSync(SESSION_GC_STAMP).mtimeMs;
-    } catch {
-      /* first run */
-    }
-    if (now - lastGc < SESSION_GC_INTERVAL_MS) return;
-    fs.mkdirSync(SESSIONS_DIR, { recursive: true });
-    fs.writeFileSync(SESSION_GC_STAMP, String(now));
-    for (const name of fs.readdirSync(SESSIONS_DIR)) {
-      if (!name.endsWith('.json')) continue;
-      const full = path.join(SESSIONS_DIR, name);
-      try {
-        if (now - fs.statSync(full).mtimeMs > SESSION_TTL_MS) fs.rmSync(full, { force: true });
-      } catch {
-        /* ignore race */
-      }
-    }
-  } catch {
-    /* never fail rendering */
-  }
-}
-
-function computeBurn(used, limit, sessionId, agentState, totalOut, burstWindowMs) {
-  const sid = typeof sessionId === 'string' && sessionId ? sessionId : null;
-  const now = Date.now();
-  let prevSamples;
-  if (sid) {
-    const sf = readJson(sessionBurnPath(sid), null);
-    if (sf && Array.isArray(sf.samples)) {
-      prevSamples = sf.samples;
-    } else {
-      // Seamless one-time read migration from pre-0.4.0 shared burn-state.json
-      const legacy = readJson(BURN_PATH, {});
-      prevSamples = Array.isArray(legacy.sessions?.[sid]) ? legacy.sessions[sid] : [];
-    }
-  } else {
-    const state = readJson(BURN_PATH, {});
-    prevSamples = Array.isArray(state.samples) ? state.samples : [];
-  }
-
-  const { eta, rate, samples } = computeEtaFromSamples(
-    prevSamples,
-    used,
-    limit,
-    now,
-    agentState,
-    totalOut,
-    burstWindowMs
-  );
-  if (JSON.stringify(samples) !== JSON.stringify(prevSamples)) {
-    if (sid) {
-      // Per-session file: zero cross-process write contention when multiple agy
-      // sessions run concurrently.
-      writeJson(sessionBurnPath(sid), { samples });
-      maybePruneSessions(now);
-    } else {
-      const latest = readJson(BURN_PATH, {});
-      const nextState = { samples };
-      if (latest?.sessions && typeof latest.sessions === 'object') {
-        nextState.sessions = latest.sessions;
-      }
-      writeJson(BURN_PATH, nextState);
-    }
-  }
-  return { eta, rate };
-}
-
-// tokens/min → a compact "tok/s" label (1.2k for thousands)
-function fmtRate(tokensPerMin) {
-  const s = Math.round(tokensPerMin / 60);
-  if (s >= 1000) return `${(s / 1000).toFixed(1)}k`;
-  return `${s}`;
-}
-
 // ---------- quota ----------
 // The payload carries per-family buckets named "<family>-5h" / "<family>-weekly"
 // ("gemini-*" for Gemini models, "3p-*" for third-party ones). Parse whatever
@@ -978,123 +702,20 @@ function quotaSecondaryBlock(tag, g, opts, th) {
 }
 
 // ---------- line assembly ----------
-// buildLine is a pure layout function: everything with side effects or I/O
-// (git, burn-rate sampling) is computed once in render() and passed in via
-// `fx`.
-// Reads optional external health metadata (first AGLINE_HEALTH_FILE, then
-// ~/.config/agline/health.json, then legacy ~/.config/agy-guardian/health.json).
-function readGuardianHealth(sessionId, now = Date.now()) {
-  if (typeof sessionId !== 'string' || !sessionId) return null;
-  const candidates = [process.env.AGLINE_HEALTH_FILE, AGLINE_HEALTH_PATH, GUARDIAN_HEALTH_PATH].filter(Boolean);
-  let entry = null;
-  for (const file of candidates) {
-    const data = readJson(file, null);
-    if (data?.sessions?.[sessionId] && typeof data.sessions[sessionId] === 'object') {
-      entry = data.sessions[sessionId];
-      break;
-    }
-  }
-  if (!entry) return null;
-  if (typeof entry.updatedAt === 'number' && now - entry.updatedAt > GUARDIAN_MAX_AGE_MS) {
-    return null;
-  }
-  const level =
-    entry.level === 'critical' || entry.level === 'warn' || entry.level === 'ok'
-      ? entry.level
-      : null;
-  if (!level) return null;
-  const steps =
-    typeof entry.steps === 'number' && Number.isFinite(entry.steps) && entry.steps >= 0
-      ? Math.round(entry.steps)
-      : 0;
-  const error400Count =
-    typeof entry.error400Count === 'number' &&
-    Number.isFinite(entry.error400Count) &&
-    entry.error400Count > 0
-      ? Math.round(entry.error400Count)
-      : 0;
-  const action =
-    typeof entry.action === 'string'
-      ? entry.action
-      : level === 'critical'
-        ? 'handoff'
-        : level === 'warn'
-          ? 'compact'
-          : 'ok';
-  return { level, action, steps, error400Count };
-}
-
-function fmtMode(p) {
-  const raw = typeof p.cycle_mode === 'string' ? p.cycle_mode.trim().toLowerCase() : '';
-  const map = { 'accept-edits': 'auto-edit', auto: 'auto', yolo: 'auto', plan: 'plan' };
-  const mode = raw && raw !== 'default' && raw !== 'normal' ? map[raw] || sanitize(raw) : null;
-  const art =
-    typeof p.artifact_count === 'number' && Number.isFinite(p.artifact_count) && p.artifact_count > 0
-      ? `art:${Math.round(p.artifact_count)}`
-      : null;
-  return { mode, art };
-}
-
-function fmtTasks(p) {
-  const runningSubs = Array.isArray(p.subagents)
-    ? p.subagents.filter((s) => s && typeof s === 'object' && s.status === 'running').length
-    : 0;
-  const bgTasks =
-    typeof p.task_count === 'number' && Number.isFinite(p.task_count) && p.task_count > 0
-      ? Math.round(p.task_count)
-      : 0;
-  const queued =
-    typeof p.pending_input_count === 'number' &&
-    Number.isFinite(p.pending_input_count) &&
-    p.pending_input_count > 0
-      ? Math.round(p.pending_input_count)
-      : 0;
-  const rawNeedsYou =
-    p.needs_you_count ??
-    p.other_needs_you ??
-    (typeof p.needs_you === 'number' ? p.needs_you : p.needs_you?.count);
-  const needsYou =
-    typeof rawNeedsYou === 'number' && Number.isFinite(rawNeedsYou) && rawNeedsYou > 0
-      ? Math.round(rawNeedsYou)
-      : 0;
-  return {
-    sub: runningSubs > 0 ? `sub:${runningSubs}` : null,
-    bg: bgTasks > 0 ? `bg:${bgTasks}` : null,
-    queued: queued > 0 ? `q:${queued}` : null,
-    needsYou: needsYou > 0 ? `●${needsYou}` : null,
-    sandbox: p.sandbox?.enabled === true,
-    confirm: p.tool_confirmation_pending === true,
-  };
-}
-
-function fmtVim(p) {
-  const raw = typeof p.vim?.mode === 'string' ? p.vim.mode.trim().toUpperCase() : '';
-  if (!raw) return null;
-  const map = { NORMAL: 'NOR', INSERT: 'INS', VISUAL: 'VIS', 'VISUAL LINE': 'V-L' };
-  return map[raw] || sanitize(raw);
-}
-
-function fmtCost(cost) {
-  const usd = numOrNull(cost?.total_usd);
-  if (usd === null || usd <= 0) return null;
-  if (usd < 0.01) return `$${usd.toFixed(3)}`;
-  return `$${usd.toFixed(2)}`;
-}
-
+// Pure stateless rendering: every displayed value comes directly from the agy
+// stdin payload (plus read-only .git metadata fallback) with zero disk writes.
 function buildLine(p, cfg, opts, fx) {
   const th = fx.th || resolveTheme(cfg.theme);
   const segs = [];
   const state = typeof p.agent_state === 'string' ? p.agent_state.trim().toLowerCase() : '';
   const active = state !== '' && state !== 'idle';
 
-  const dropBadges = !!(opts.dropBadges || opts.dropExtras);
+  const dropEffort = !!(opts.dropEffort || opts.dropBadges || opts.dropExtras);
   const dropTokens = !!(opts.dropTokens || opts.dropExtras);
 
   // Zone 1 — Identity: activity glyph + model name + subtle effort accent
   let lead = '';
-  if (fx.tasks?.confirm) {
-    lead = `${th.confirm('!')} `;
-  } else if (state === 'error') {
+  if (state === 'error') {
     lead = `${th.err('×')} `;
   } else if (active) {
     const frames = ['◐', '◓', '◑', '◒'];
@@ -1102,13 +723,13 @@ function buildLine(p, cfg, opts, fx) {
     lead = `${th.spin(frames[Math.abs(tick) % 4])} `;
   }
 
-  const showEff = cfg.showEffort && !dropBadges && fx.effort;
+  const showEff = !dropEffort && fx.effort;
   const modelSeg = showEff
     ? `${th.model(fx.modelName)}${th.effort(` · ${fx.effort}`)}`
     : th.model(fx.modelName);
   segs.push(`${lead}${modelSeg}`);
 
-  // Zone 2 — Workspace: directory + VCS branch + mode/runtime signals (no bracket soup)
+  // Zone 2 — Workspace: directory + VCS branch
   let wsSeg = th.ws(fx.wsBase);
   if (fx.gi) {
     const branch = sanitize(fx.gi.branch);
@@ -1117,27 +738,9 @@ function buildLine(p, cfg, opts, fx) {
     wsSeg += ` ${th.vcs(`${vcsPrefix}${branch}${fx.gi.dirty ? th.dirty('*') : ''}`)}`;
     if (fx.gi.diverged) wsSeg += ` ${th.vcs('⇅')}`;
   }
-  if (cfg.showMode && !dropBadges) {
-    if (fx.mode) wsSeg += ` ${th.mode(fx.mode)}`;
-    if (fx.tasks?.sandbox) wsSeg += ` ${th.sandbox('sbx')}`;
-    if (fx.vim) wsSeg += ` ${th.vim(fx.vim)}`;
-    if (fx.art) wsSeg += ` ${th.muted(fx.art)}`;
-  }
-  if (cfg.showTasks && !dropBadges && fx.tasks) {
-    if (fx.tasks.sub) wsSeg += ` ${th.sub(fx.tasks.sub)}`;
-    if (fx.tasks.bg) wsSeg += ` ${th.muted(fx.tasks.bg)}`;
-    if (fx.tasks.queued) wsSeg += ` ${th.mode(fx.tasks.queued)}`;
-  }
   segs.push(wsSeg);
 
-  if (fx.tasks?.confirm) {
-    segs.push(th.confirm('confirm'));
-  }
-
-  // Zone 3 — Context (THE single hero progress bar) + unified telemetry tail
-  const guardianAlert =
-    cfg.showHealth && fx.health && (fx.health.level === 'critical' || fx.health.level === 'warn');
-
+  // Zone 3 — Context (THE single hero progress bar) + factual telemetry tail
   const isCrit = fx.pct >= cfg.contextCritical;
   const isWarn = !isCrit && fx.pct >= cfg.contextWarning;
   const level = isCrit ? 'crit' : isWarn ? 'warn' : 'ok';
@@ -1145,21 +748,18 @@ function buildLine(p, cfg, opts, fx) {
   let ctxSeg = `${renderBar(fx.pct, cfg.barWidth, cfg.barStyle, level, th)} ${pctFn(`${fx.pctLabel}%`)}`;
 
   const telemetry = [];
-  if (cfg.showContextTokens && !dropTokens && fx.tokLabel) {
+  if (!dropTokens && fx.tokLabel) {
     telemetry.push(th.muted(fx.tokLabel));
     if (fx.cachePct !== null && fx.cachePct > 0) {
       const cacheStr = `⚡${fx.cachePct}%`;
       telemetry.push(fx.cachePct < 40 ? th.warn(cacheStr) : th.muted(cacheStr));
     }
   }
-  if (cfg.showEta && !opts.dropEta && fx.eta) telemetry.push(th.muted(`~${fx.eta}`));
-  if (cfg.showBurnRate && !opts.dropRate && fx.rate) telemetry.push(th.muted(`${fmtRate(fx.rate)} tok/s`));
-  if (cfg.showCost && !dropBadges && fx.cost) telemetry.push(th.muted(fx.cost));
   if (telemetry.length) {
     ctxSeg += ` ${telemetry.join(` ${th.muted('·')} `)}`;
   }
 
-  if (!guardianAlert && fx.pct >= cfg.contextCritical) {
+  if (fx.pct >= cfg.contextCritical) {
     if (fx.ceilingAligned) {
       const cue = fx.pct >= 100 ? th.cueBold('compacting') : th.cue('auto-compact');
       ctxSeg += telemetry.length ? ` ${th.muted('·')} ${cue}` : ` ${cue}`;
@@ -1168,24 +768,6 @@ function buildLine(p, cfg, opts, fx) {
     }
   }
   segs.push(ctxSeg);
-
-  if (guardianAlert) {
-    if (fx.health.level === 'critical') {
-      const tag =
-        fx.health.error400Count > 0
-          ? '⚠️ 400 · /new'
-          : fx.health.steps > 0 && !dropBadges
-            ? `⚠️ ${fx.health.steps} steps · /handoff`
-            : '⚠️ /handoff';
-      segs.push(th.critBold(tag));
-    } else {
-      const tag =
-        fx.health.steps > 0 && !dropBadges
-          ? `⚠️ ${fx.health.steps} steps · /compact`
-          : '⚠️ /compact';
-      segs.push(th.cueBold(tag));
-    }
-  }
 
   // Zone 4 — Quota: clean semantic numbers with tight (countdown) binding;
   // secondary family is compact "3p 100%/15%" so bottlenecks stand out.
@@ -1214,11 +796,6 @@ function buildLine(p, cfg, opts, fx) {
         if (secondaryBlocks.length) segs.push(secondaryBlocks.join(` ${th.muted('·')} `));
       }
     }
-  }
-
-  // Exception — Cross-session "needs you" counter (survives badge folding)
-  if (cfg.showTasks && fx.tasks?.needsYou) {
-    segs.push(th.needsYou(fx.tasks.needsYou));
   }
 
   const sep = ` ${th.sep('│')} `;
@@ -1279,14 +856,6 @@ function render(p, overrides = null) {
   const ceilingAligned =
     hasExplicitUsed && effectiveLimit > 0 && rawLimit > 0 && effectiveLimit < rawLimit * 0.95;
 
-  const sessionId = p.session_id || p.conversation_id || null;
-  const totalOut = numOrNull(cw.total_output_tokens);
-  const burn = overrides?.burn
-    ? overrides.burn
-    : cfg.showEta || cfg.showBurnRate
-      ? computeBurn(used, effectiveLimit, sessionId, p.agent_state, totalOut, cfg.burnWindowMs)
-      : { eta: null, rate: null };
-
   const hasLiveTokens =
     numOrNull(cw.total_input_tokens) !== null ||
     (cw.current_usage && typeof cw.current_usage === 'object');
@@ -1335,7 +904,6 @@ function render(p, overrides = null) {
     }
   }
 
-  const { mode, art } = fmtMode(p);
   const fx = {
     th,
     spinnerFrame: overrides?.spinnerFrame,
@@ -1344,64 +912,25 @@ function render(p, overrides = null) {
     effort: fmtEffort(p.model),
     wsBase,
     gi,
-    mode,
-    art,
-    vim: fmtVim(p),
-    tasks: fmtTasks(p),
-    cost: cfg.showCost ? fmtCost(p.cost) : null,
     pct,
     pctLabel,
     ceilingAligned,
     tokLabel,
     cachePct,
-    eta: cfg.showEta ? burn.eta : null,
-    rate: cfg.showBurnRate ? burn.rate : null,
-    health: overrides && 'health' in overrides ? overrides.health : cfg.showHealth ? readGuardianHealth(sessionId) : null,
   };
 
   const tw = Number(cfg.maxWidth ?? p.terminal_width);
   const effW = Math.max(40, (Number.isFinite(tw) && tw > 0 ? tw : 80) - 2);
-  const active = typeof p.agent_state === 'string' && p.agent_state !== '' && p.agent_state !== 'idle';
-  // Drop secondary quota BEFORE primary session extras so medium-width terminals
-  // (e.g. 140-160 cols) keep effort, mode, and token/ceiling counts instead of
-  // sacrificing them for the other model family's quota.
-  const attempts = active
-    ? [
-        {},
-        { dropSecondary: true },
-        { dropSecondary: true, dropBadges: true },
-        { dropSecondary: true, dropBadges: true, dropTokens: true },
-        { dropSecondary: true, dropBadges: true, dropTokens: true, dropRate: true },
-        { dropSecondary: true, dropBadges: true, dropTokens: true, dropRate: true, dropEta: true },
-        { dropSecondary: true, dropBadges: true, dropTokens: true, dropRate: true, dropEta: true, dropWeekly: true },
-        {
-          dropSecondary: true,
-          dropBadges: true,
-          dropTokens: true,
-          dropRate: true,
-          dropEta: true,
-          dropWeekly: true,
-          dropCountdowns: true,
-        },
-      ]
-    : [
-        {},
-        { dropRate: true },
-        { dropRate: true, dropSecondary: true },
-        { dropRate: true, dropSecondary: true, dropBadges: true },
-        { dropRate: true, dropSecondary: true, dropBadges: true, dropTokens: true },
-        { dropRate: true, dropSecondary: true, dropBadges: true, dropTokens: true, dropEta: true },
-        { dropRate: true, dropSecondary: true, dropBadges: true, dropTokens: true, dropEta: true, dropWeekly: true },
-        {
-          dropRate: true,
-          dropSecondary: true,
-          dropBadges: true,
-          dropTokens: true,
-          dropEta: true,
-          dropWeekly: true,
-          dropCountdowns: true,
-        },
-      ];
+  // Progressive width folding: drop secondary quota first, then effort tag,
+  // then token/cache counts, then weekly quota, then reset countdowns.
+  const attempts = [
+    {},
+    { dropSecondary: true },
+    { dropSecondary: true, dropEffort: true },
+    { dropSecondary: true, dropEffort: true, dropTokens: true },
+    { dropSecondary: true, dropEffort: true, dropTokens: true, dropWeekly: true },
+    { dropSecondary: true, dropEffort: true, dropTokens: true, dropWeekly: true, dropCountdowns: true },
+  ];
   let line = '';
   for (const opts of attempts) {
     line = buildLine(p, cfg, opts, fx);
@@ -1776,12 +1305,21 @@ function cmdInstall() {
   } else {
     previousStatusLine = prev ?? null;
   }
-  writeJson(RECEIPT_PATH, {
-    version: VERSION,
-    installedAt: new Date().toISOString(),
-    settingsPath: SETTINGS_PATH,
-    previousStatusLine,
-  });
+  fs.mkdirSync(CONFIG_DIR, { recursive: true });
+  writeFileAtomic(
+    RECEIPT_PATH,
+    JSON.stringify(
+      {
+        version: VERSION,
+        installedAt: new Date().toISOString(),
+        settingsPath: SETTINGS_PATH,
+        previousStatusLine,
+      },
+      null,
+      2
+    ) + '\n',
+    0o644
+  );
 
   settings.statusLine = { type: 'command', command: statusLineCommand(), enabled: true };
   writeSettingsAtomic(settings, existed);
@@ -1916,10 +1454,8 @@ function validateConfig(cfg) {
   }
   const numeric = {
     barWidth: [1, 100],
-    quotaBarWidth: [1, 100], // legacy key tolerated silently for pre-0.5 configs
     contextWarning: [0, 100],
     contextCritical: [0, 100],
-    burnWindowMs: [0, 120000],
   };
   for (const [k, [lo, hi]] of Object.entries(numeric)) {
     const v = cfg[k];
@@ -1931,23 +1467,10 @@ function validateConfig(cfg) {
     const v = Number(cfg.maxWidth);
     if (!(Number.isFinite(v) && v > 0)) invalid.push('maxWidth (want positive number or null)');
   }
-  for (const k of [
-    'showEta',
-    'showBurnRate',
-    'showQuota',
-    'showSecondaryQuota',
-    'showGit',
-    'showEffort',
-    'showContextTokens',
-    'showMode',
-    'showTasks',
-    'showCost',
-    'showHealth',
-  ]) {
+  for (const k of ['showQuota', 'showSecondaryQuota', 'showGit']) {
     if (cfg[k] !== undefined && typeof cfg[k] !== 'boolean') invalid.push(`${k} (want boolean)`);
   }
-  // showStreak (0.2.8) and quotaBarWidth (0.5.0) are tolerated silently in existing configs.
-  const known = new Set([...Object.keys(DEFAULTS), 'showStreak', 'quotaBarWidth']);
+  const known = new Set([...Object.keys(DEFAULTS), ...LEGACY_CONFIG_KEYS]);
   for (const k of Object.keys(cfg)) {
     if (!known.has(k)) invalid.push(`${k} (unknown key)`);
   }
@@ -2019,7 +1542,7 @@ function previewScenarios(width) {
         quota: quotaBoth,
         terminal_width: width,
       },
-      overrides: { gi: { branch: 'main', dirty: true, diverged: false }, burn: { eta: '18m', rate: 72000 }, health: null, spinnerFrame: 0 },
+      overrides: { gi: { branch: 'main', dirty: true, diverged: false }, spinnerFrame: 0 },
     },
     {
       label: 'Approaching auto-compact (92%)',
@@ -2038,7 +1561,7 @@ function previewScenarios(width) {
         quota: quotaBoth,
         terminal_width: width,
       },
-      overrides: { gi: { branch: 'feat/hud', dirty: true, diverged: true }, burn: { eta: '2m', rate: 54000 }, health: null, spinnerFrame: 1 },
+      overrides: { gi: { branch: 'feat/hud', dirty: true, diverged: true }, spinnerFrame: 1 },
     },
     {
       label: 'Auto-compact imminent (102%)',
@@ -2055,30 +1578,24 @@ function previewScenarios(width) {
         quota: quotaBoth,
         terminal_width: width,
       },
-      overrides: { gi: { branch: 'main', dirty: false, diverged: false }, burn: { eta: null, rate: 48000 }, health: null, spinnerFrame: 2 },
+      overrides: { gi: { branch: 'main', dirty: false, diverged: false }, spinnerFrame: 2 },
     },
     {
-      label: 'Orchestrator + subagents + confirm + needs-you',
+      label: 'Orchestrator (diverged branch · low cache)',
       payload: {
         cwd: '/code/mrce',
         model: { id: 'Orchestrator (Neon)', display_name: 'Orchestrator (Neon)', effort: 'xhigh' },
         agent_state: 'working',
-        cycle_mode: 'auto',
-        sandbox: { enabled: true },
-        tool_confirmation_pending: true,
-        subagents: [{ status: 'running' }, { status: 'running' }, { status: 'completed' }],
-        task_count: 1,
-        needs_you_count: 2,
         context_window: {
           total_input_tokens: 164000,
           context_window_size: 1048576,
           used_percentage: 32.03125,
-          current_usage: { input_tokens: 12000, cache_read_input_tokens: 152000, output_tokens: 800 },
+          current_usage: { input_tokens: 118000, cache_read_input_tokens: 46000, output_tokens: 800 },
         },
         quota: quotaBoth,
         terminal_width: width,
       },
-      overrides: { gi: { branch: 'main', dirty: false, diverged: false }, burn: { eta: '42m', rate: 30000 }, health: null, spinnerFrame: 3 },
+      overrides: { gi: { branch: 'feat/sync', dirty: true, diverged: true }, spinnerFrame: 3 },
     },
     {
       label: 'Claude 3p + CJK workspace',
@@ -2086,7 +1603,6 @@ function previewScenarios(width) {
         cwd: '/code/量化策略',
         model: { id: 'Claude Opus 5.5 (High)', display_name: 'Claude Opus 5.5 (High)', effort: 'high' },
         agent_state: 'idle',
-        cycle_mode: 'plan',
         context_window: {
           total_input_tokens: 112000,
           context_window_size: 200000,
@@ -2096,7 +1612,7 @@ function previewScenarios(width) {
         quota: quotaBoth,
         terminal_width: width,
       },
-      overrides: { gi: { branch: 'prod', dirty: false, diverged: false }, burn: { eta: '15m', rate: null }, health: null },
+      overrides: { gi: { branch: 'prod', dirty: false, diverged: false } },
     },
     {
       label: 'Narrow terminal (80 cols)',
@@ -2104,7 +1620,6 @@ function previewScenarios(width) {
         cwd: '/code/veyra',
         model: { id: 'Gemini Neon (XHigh)', display_name: 'Gemini Neon (XHigh)', effort: 'xhigh' },
         agent_state: 'working',
-        cycle_mode: 'accept-edits',
         context_window: {
           total_input_tokens: 247198,
           context_window_size: 1048576,
@@ -2113,7 +1628,7 @@ function previewScenarios(width) {
         quota: quotaBoth,
         terminal_width: 80,
       },
-      overrides: { gi: { branch: 'main', dirty: true, diverged: false }, burn: { eta: '18m', rate: 72000 }, health: null, spinnerFrame: 0 },
+      overrides: { gi: { branch: 'main', dirty: true, diverged: false }, spinnerFrame: 0 },
     },
   ];
 }
@@ -2434,15 +1949,15 @@ async function cmdDoctor(args = []) {
     }
   }
 
-  // state dir writable (sessions/ and burn-state.json live here)
+  // config dir writable (config.json and install-receipt.json live here)
   try {
     fs.mkdirSync(CONFIG_DIR, { recursive: true });
     const probe = path.join(CONFIG_DIR, '.doctor-write-probe');
     fs.writeFileSync(probe, 'ok');
     fs.rmSync(probe, { force: true });
-    ok(`state dir writable: ${CONFIG_DIR}`);
+    ok(`config dir writable: ${CONFIG_DIR}`);
   } catch {
-    bad(`state dir not writable: ${CONFIG_DIR}`);
+    bad(`config dir not writable: ${CONFIG_DIR}`);
   }
 
   if (checkUpdate) {
@@ -2475,14 +1990,14 @@ Usage:
   agline uninstall        restore/remove the statusLine setting and delete
                           ~/.local/share/agline and the command shim
   agline preview [opts]   preview realistic statusline frames in your terminal
-                          (--theme <name>, --bar <line|blocks|smooth|dots>, --width <n>,
+                          (--theme <name>, --bar <line|blocks|smooth>, --width <n>,
                            --all-themes)
   agline theme [name]     list themes with live previews, or switch active theme
                           (${THEMES.join(', ')})
   agline config [k [v]]   inspect config, set a key (\`agline config barStyle smooth\`),
                           or reset defaults (\`agline config reset\`)
   agline doctor           check node version, statusLine wiring, installed copy,
-                          command shim, config and state dir (--check-update for npm)
+                          command shim, and config (--check-update for npm)
   agline update           check npm for a newer release and upgrade in place
   agline --record F       render normally and also append the raw stdin payload to
                           the file F (diagnostics: capture what your Antigravity
@@ -2508,22 +2023,12 @@ export {
   fmtEffort,
   fmtTokens,
   resolveContextCeiling,
-  fmtMode,
-  fmtTasks,
-  fmtVim,
-  fmtCost,
-  readGuardianHealth,
   gitInfo,
   vlen,
   truncateAnsi,
   bar,
   renderBar,
-  fmtEta,
   fmtCountdown,
-  fmtRate,
-  computeEtaFromSamples,
-  computeBurn,
-  sessionBurnPath,
   selectQuotaFamily,
   quotaFamilies,
   quotaBlock,

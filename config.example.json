@@ -5,16 +5,7 @@
   "maxWidth": null,
   "contextWarning": 70,
   "contextCritical": 85,
-  "burnWindowMs": 2500,
-  "showEta": true,
-  "showBurnRate": false,
   "showQuota": true,
   "showSecondaryQuota": true,
-  "showGit": true,
-  "showEffort": true,
-  "showContextTokens": true,
-  "showMode": true,
-  "showTasks": true,
-  "showCost": false,
-  "showHealth": true
+  "showGit": true
 }

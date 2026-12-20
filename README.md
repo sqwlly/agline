@@ -1,7 +1,7 @@
 # agline
 
 A zero-dependency, single-line statusline HUD for **Google Antigravity CLI** (`agy`).
-One Node.js ESM file — no `npm install`, no build step. Node 18+ is enough.
+One Node.js ESM file — no `npm install`, no build step, zero disk writes per render. Node 18+ is enough.
 
 Inspired by agy-hud (MIT) by AllenMuu — built for Antigravity CLI `1.4.3`–`1.6.x`'s statusline protocol.
 
@@ -12,36 +12,33 @@ Inspired by agy-hud (MIT) by AllenMuu — built for Antigravity CLI `1.4.3`–`1
 ## What it shows
 
 ```
-◐ Gemini Neon · XH │ veyra main* auto-edit │ ━━━━━───── 48% 247k/512k · ⚡94% · ~18m │ 5h 89%(3h48m) · Wk 87%(6d6h) │ 3p 100%/15%
+◐ Gemini Neon · XH │ veyra main* │ ━━━━━───── 48% 247k/512k · ⚡94% │ 5h 89%(3h48m) · Wk 87%(6d6h) │ 3p 100%/15%
 ```
 
-Designed around **4 clean visual zones** (~127 cols full-width, fitting standard 130–140 col split panes without folding) and a **single hero progress bar** for Context:
+Designed around **4 self-explanatory zones** (~108 cols full-width, fitting standard split panes without folding) and a **single hero progress bar** for Context — 100% stateless, factual ground-truth data from `agy` with zero disk I/O per frame and zero duplication of `agy`'s own TUI chrome:
 
-- **Identity**: activity glyph (`◐ ◓ ◑ ◒` working, `!` confirming, `×` error) + model name + subtle effort accent (`· XH` / `H` / `M` / `L` / `MAX` / `MIN`, deduplicating trailing `(XHigh)` / `(High)` / `(Extra)` while keeping variants like `Orchestrator (Neon)`)
+- **Identity**: activity glyph (`◐ ◓ ◑ ◒` working, `×` error) + model name + subtle effort accent (`· XH` / `H` / `M` / `L` / `MAX` / `MIN`, deduplicating trailing `(XHigh)` / `(High)` / `(Extra)` while keeping model variants like `Orchestrator (Neon)`)
 - **Workspace & VCS**: bold workspace name + branch (`main*`, `⇅` when diverged from `origin`, `jj:`/`hg:` prefix for non-git VCS via `payload.vcs`). Prefers `vcs.dirty` from `agy` when present, falling back to pure filesystem `.git` reads (walking up from cwd and `workspace.project_dir`, resolving linked worktrees via `commondir`)
-- **Mode & runtime signals**: `auto-edit` / `auto` / `plan`, `sbx` when sandboxed, Vim mode (`NOR`/`INS`/`VIS`/`V-L`), `art:5`, live counters (`sub:N`, `bg:N`, `q:N`), `confirm` when waiting on approval, and cross-session `needs_you` (`●N`)
-- **Context (the single hero bar)**: Box-Drawing `line` rail by default (`━━━━━─────`, unified with `│`, zero mid-bar gaps, universal font support — or `blocks` `▰▱` / `smooth` seamless 8-step track / `dots` `●○`) + bold percentage + unified telemetry (`247k/512k · ⚡94% · ~18m`):
-  - Infers the active auto-compaction ceiling on `agy >= 1.5.30` (`512k` or `AGY_CLI_AUTO_COMPACT_OVERRIDE`), aligning `~ETA` to compaction and showing calm inline `auto-compact` (`85%–99%`) / `compacting` (`>= 100%`) cues
-  - Rolling 10-minute `~ETA` from lock-free per-session files (`~/.config/agline/sessions/<session_id>.json`), plus opt-in step-average output throughput (`showBurnRate: true` → `46 tok/s`, strictly measuring `total_output_tokens` without file-read spikes or artificial decay)
-  - Cache-hit percent (`⚡94%`, highlighted yellow when `<40%`)
-- **Quota**: color-coded percentages with parenthesized reset countdowns (`5h 89%(3h48m) · Wk 87%(6d6h)` — zero countdown ambiguity, skipping `disabled` buckets, supporting `remaining_amount`). First-party Gemini / Orchestrator models lead with `gemini`; third-party models lead with `3p`. The secondary family compacts to `3p 100%/15%` (or `G 89%/87%`) so low bottlenecks jump out in bold red without noisy micro-bars
+- **Context (the single hero bar)**: Box-Drawing `line` rail by default (`━━━━━─────`, unified with `│`, zero mid-bar gaps, universal font support — or `blocks` `▰▱` / `smooth` seamless 8-step track) + bold percentage + factual telemetry (`247k/512k · ⚡94%`):
+  - Infers the active auto-compaction ceiling on `agy >= 1.5.30` (`512k` or `AGY_CLI_AUTO_COMPACT_OVERRIDE`), showing calm inline `auto-compact` (`85%–99%`) / `compacting` (`>= 100%`) cues
+  - Prompt cache hit percent (`⚡94%`, highlighted yellow when `<40%`)
+- **Quota**: color-coded percentages with parenthesized reset countdowns (`5h 89%(3h48m) · Wk 87%(6d6h)` — skipping `disabled` buckets, supporting `remaining_amount`). First-party Gemini / Orchestrator models lead with `gemini`; third-party models lead with `3p`. The secondary family compacts to `3p 100%/15%` (or `G 89%/87%`) so low bottlenecks jump out in bold red without noisy micro-bars
 - **Themes & legibility**: `auto` (default, crisp on both dark and light terminals), `dark`, `light`, `tokyo` (Tokyo Night truecolor with automatic ANSI fallback), and `mono`. Full CJK/fullwidth/emoji width measurement so non-ASCII workspaces never wrap. Respects `NO_COLOR`
-- **Optional**: opt-in session spend (`showCost: true` → `$0.42`), opt-in step output throughput (`showBurnRate: true` → `tok/s`), and external session health badges (`showHealth: true`, reading `AGLINE_HEALTH_FILE`, `~/.config/agline/health.json`, or `~/.config/agy-guardian/health.json` if present)
 
-Segments fold progressively to fit any terminal width (down to 80 cols while keeping both `5h` and `Wk` countdowns): secondary quota folds before primary details, badges fold before context token counts, then opt-in `tok/s` → `~ETA` → `Wk` → countdowns → `…` truncation.
+Segments fold progressively to fit any terminal width (down to 80 cols while keeping both `5h` and `Wk` countdowns): secondary quota → effort → context token counts → `Wk` → countdowns → `…` truncation.
 
 ## Why agline (vs built-in `usageIndicators`)
 
-`agy 1.5.28+` ships opt-in `usageIndicators` (`ctx 42%` + single-family quota). `agline` goes further in one compact line:
+`agy 1.5.28+` ships opt-in `usageIndicators` (`ctx 42%` + single-family quota). `agline` goes further in one compact, stateless line:
 
 | Capability | Built-in `usageIndicators` | `agline` |
 | --- | --- | --- |
 | Auto-compact ceiling visibility | Percentage only (`ctx 48%`) | Percentage + exact ratio (`247k/512k`) + `auto-compact` / `compacting` |
 | Prompt cache hit rate | — | Live `⚡94%` (flags cache collapse `<40%`) |
-| Compaction ETA & output throughput | — | Ceiling-aligned `~ETA` (+ opt-in `tok/s` output average) |
 | Dual quota visibility | Active model family only | Primary `5h`/`Wk` + secondary `3p`/`G` family side-by-side |
-| Themes & bar styles | Built-in | 5 themes (`auto`/`dark`/`light`/`tokyo`/`mono`) + `line` / `blocks` / `smooth` / `dots` |
-| Multi-session & runtime glance | Split across panels | Git branch/dirty/`⇅`, `sbx`, `sub:N`, `bg:N`, `confirm`, `●N` |
+| VCS glance | Branch only | Branch + dirty `*` + origin diverged `⇅` (git / jj / hg) |
+| Themes & bar styles | Built-in | 5 themes (`auto`/`dark`/`light`/`tokyo`/`mono`) + `line` / `blocks` / `smooth` |
+| Stateless speed | Built-in | Pure zero-I/O render (~35 ms, zero state files) |
 
 ## Install
 
@@ -90,14 +87,13 @@ agline theme tokyo                    # switch theme (auto | dark | light | toky
 
 agline config                         # show effective config & customized keys
 agline config barStyle smooth         # set any key atomically with validation
-agline config showCost true           # enable USD spend badge (useful for PAYG / GEMINI_API_KEY)
 agline config reset                   # restore built-in defaults
 ```
 
 ## Update & Doctor
 
 ```sh
-agline doctor                         # offline health check (node, settings, shim, config, state dir)
+agline doctor                         # offline health check (node, settings, shim, config)
 agline doctor --check-update          # also check npm registry for a newer version
 agline update                         # check npm and upgrade the local copy in place
 ```
@@ -133,7 +129,7 @@ Windows (win32) is supported on a best-effort basis — it is implemented and un
 
 ## Config
 
-`~/.config/agline/config.json` (all keys optional, defaults shown):
+`~/.config/agline/config.json` (all 9 keys optional, defaults shown):
 
 ```json
 {
@@ -143,29 +139,18 @@ Windows (win32) is supported on a best-effort basis — it is implemented and un
   "maxWidth": null,
   "contextWarning": 70,
   "contextCritical": 85,
-  "burnWindowMs": 2500,
-  "showEta": true,
-  "showBurnRate": false,
   "showQuota": true,
   "showSecondaryQuota": true,
-  "showGit": true,
-  "showEffort": true,
-  "showContextTokens": true,
-  "showMode": true,
-  "showTasks": true,
-  "showCost": false,
-  "showHealth": true
+  "showGit": true
 }
 ```
 
 - `theme` — color palette: `auto` (adaptive light + dark ANSI), `dark`, `light`, `tokyo` (Tokyo Night truecolor with ANSI fallback), `mono`
-- `barStyle` — Context hero bar glyphs: `line` (default, Box Drawing `━`/`─`), `blocks` (`▰▱`), `smooth` (8-step seamless track on `dark`/`light`/`tokyo`, integer `█`/`░` on `auto`/`mono`), `dots` (`●○`)
+- `barStyle` — Context hero bar glyphs: `line` (default, Box Drawing `━`/`─`), `blocks` (`▰▱`), `smooth` (8-step seamless track on `dark`/`light`/`tokyo`, integer `█`/`░` on `auto`/`mono`)
 - `barWidth` — cells in the Context progress bar
 - `maxWidth` — hard cap for the rendered line; `null` uses `terminal_width` from the payload (fallback 80), minus 2, floor 40
 - `contextWarning` / `contextCritical` — percent thresholds for yellow / red (and inline `auto-compact` / `⚠️ /compact` cues)
-- `burnWindowMs` — burst window in milliseconds for opt-in `tok/s` step-average output throughput (`0..120000`)
-- `showEta` / `showBurnRate` (default `false`) / `showQuota` / `showGit` / `showEffort` / `showContextTokens` / `showMode` / `showTasks` / `showCost` (default `false`) / `showHealth` — segment toggles
-- `showSecondaryQuota` — also show the *other* quota family in compact ratio form (`3p 100%/15%` while on Gemini, `G 89%/87%` while on a third-party model)
+- `showQuota` / `showSecondaryQuota` / `showGit` — section toggles (`showSecondaryQuota` displays the other quota family as compact `3p 100%/15%` or `G 89%/87%`)
 
 ## Files
 
@@ -175,7 +160,6 @@ Windows (win32) is supported on a best-effort basis — it is implemented and un
 | `config.example.json` | documented defaults (reference only; the installer embeds them) |
 | `~/.local/bin/agline` | command shim → `~/.local/share/agline/agline.mjs` (POSIX; `agline.cmd` on Windows) |
 | `~/.config/agline/config.json` | runtime config (not in repo) |
-| `~/.config/agline/sessions/` | per-session lock-free ETA & burn-rate samples (auto-pruned after 7 days) |
 
 ## Development
 

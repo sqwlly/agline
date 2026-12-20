@@ -1,6 +1,5 @@
 // agline test suite — zero dependencies, node:test only. Runs fully offline:
-// HOME is redirected to a temp dir BEFORE importing the module, so all state
-// files (config, burn-rate samples) land in the temp dir.
+// HOME is redirected to a temp dir BEFORE importing the module.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -29,21 +28,12 @@ const {
   fmtEffort,
   fmtTokens,
   resolveContextCeiling,
-  fmtMode,
-  fmtTasks,
-  fmtVim,
-  fmtCost,
-  readGuardianHealth,
   gitInfo,
   vlen,
   truncateAnsi,
   bar,
   renderBar,
-  fmtEta,
   fmtCountdown,
-  computeEtaFromSamples,
-  sessionBurnPath,
-  fmtRate,
   selectQuotaFamily,
   quotaFamilies,
   quotaBlock,
@@ -197,183 +187,21 @@ test('quota countdown uses the compact format', () => {
 });
 
 // ---------- compact formats ----------
-test('compact countdown/ETA formats', () => {
+test('compact countdown and token formats', () => {
   assert.equal(fmtCountdown(45 * 60000), '45m');
   assert.equal(fmtCountdown(9960 * 1000), '2h46m');
   assert.equal(fmtCountdown((3 * 24 + 4) * 3600 * 1000), '3d4h');
   assert.equal(fmtCountdown(2 * 86400000), '2d');
   assert.equal(fmtCountdown(0), null);
-  assert.equal(fmtEta(30.3), '30m');
-  assert.equal(fmtEta(166), '2h46m');
-  assert.equal(fmtEta(120), '2h');
-  assert.equal(fmtEta(0.5), '<1m');
-  assert.equal(fmtEta(8 * 24 * 60), '>7d');
-});
-
-// ---------- ETA from samples ----------
-test('ETA: <60s span → none, increasing → value, drop>30% → reset, cap >7d', () => {
-  const limit = 1000000;
-  let r = computeEtaFromSamples(
-    [
-      { t: 0, used: 1000 },
-      { t: 30000, used: 2000 },
-    ],
-    2000,
-    limit,
-    30000
-  );
-  assert.equal(r.eta, null); // 30s of history is not enough
-
-  r = computeEtaFromSamples(
-    [
-      { t: 0, used: 1000, out: 1000 },
-      { t: 120000, used: 22000, out: 22000 },
-    ],
-    22000,
-    limit,
-    120000,
-    'idle',
-    22000
-  );
-  // rate = 21000 out tok / 2 min = 10500/min; remaining 978000 → 93.1 min → 1h33m
-  assert.equal(r.eta, '1h33m');
-  assert.equal(r.rate, 10500);
-  assert.equal(fmtRate(r.rate), '175');
-
-  // Legacy samples without total_output_tokens still compute ETA, but keep rate honest (null)
-  const noOut = computeEtaFromSamples(
-    [
-      { t: 0, used: 1000 },
-      { t: 120000, used: 22000 },
-    ],
-    22000,
-    limit,
-    120000
-  );
-  assert.equal(noOut.eta, '1h33m');
-  assert.equal(noOut.rate, null);
-
-  r = computeEtaFromSamples(
-    [
-      { t: 0, used: 100000 },
-      { t: 120000, used: 200000 },
-    ],
-    50000, // < 70% of last sample → new session / compaction
-    limit,
-    120000
-  );
-  assert.equal(r.eta, null);
-  assert.equal(r.samples.length, 1);
-  assert.equal(r.samples[0].used, 50000);
-
-  r = computeEtaFromSamples(
-    [
-      { t: 0, used: 100 },
-      { t: 120000, used: 200 },
-    ],
-    200,
-    limit,
-    120000
-  );
-  assert.equal(r.eta, '>7d'); // slow burn is capped
-});
-
-test('fmtRate: tok/s with a k suffix for thousands', () => {
-  assert.equal(fmtRate(19016), '317');
-  assert.equal(fmtRate(59940), '999');
-  assert.equal(fmtRate(60000), '1.0k');
-  assert.equal(fmtRate(600), '10');
-  assert.equal(fmtRate(90000 * 60), '90.0k');
-});
-
-test('honest output rate: measures total_output_tokens only, ignores file-read context spikes, ignores idle plateaus, expires after 60s', () => {
-  const limit = 1000000;
-  // 1) Initial sample at t=0
-  let r = computeEtaFromSamples([], 50000, limit, 0, 'working', 10000);
-  assert.equal(r.samples.length, 1);
-  assert.equal(r.rate, null);
-  assert.equal(r.eta, null);
-
-  // 2) Big file read (+11,960 context tokens) + small model output (+586 out) over 12.8s:
-  //    MUST report honest 46 tok/s (from dOut), NEVER 934 tok/s (from dIn)!
-  r = computeEtaFromSamples(r.samples, 61960, limit, 12800, 'working', 10586);
-  assert.equal(r.samples.length, 2);
-  assert.equal(r.eta, null, 'ETA still waits for 60s span');
-  assert.equal(fmtRate(r.rate), '46', 'reports genuine output throughput (not file-read spike)');
-
-  // 3) User is idle for 3 minutes (heartbeats unchanged), then starts a new turn at t=192800
-  r = computeEtaFromSamples(r.samples, 61960, limit, 192800, 'idle', 10586);
-  assert.equal(r.rate, null, 'burn rate hides after >60s of inactivity');
-
-  // 4) 5s after the turn starts (t=197800), +3000 output tokens arrive -> 600 tok/s (not diluted by 3m idle gap)
-  r = computeEtaFromSamples(r.samples, 64960, limit, 197800, 'working', 13586);
-  assert.equal(fmtRate(r.rate), '600', 'prior idle plateau excluded from burst rate');
-});
-
-test('instantaneous step responsiveness: idle->working start anchor, split used/out pairs, and no artificial decay while waiting', () => {
-  const limit = 1000000;
-  // Turn 1: t=0 -> t=4000 (+2400 out = 600 tok/s), then turn ends (idle at t=4300)
-  let r = computeEtaFromSamples([], 50000, limit, 0, 'working', 10000);
-  r = computeEtaFromSamples(r.samples, 52400, limit, 4000, 'working', 12400);
-  assert.equal(fmtRate(r.rate), '600');
-  r = computeEtaFromSamples(r.samples, 52400, limit, 4300, 'idle', 12400);
-  assert.equal(fmtRate(r.rate), '600', 'final turn rate stays visible right after turn completes');
-
-  // User reads for 20s (<60s), then submits Turn 2 at t=24300 (idle -> working, tokens unchanged)
-  r = computeEtaFromSamples(r.samples, 52400, limit, 24300, 'working', 12400);
-  assert.equal(r.rate, null, 'stale rate clears when new turn begins after idle pause');
-
-  // 3s into Turn 2 (t=27300), Step 1 finishes (+2400 out tokens in 3s = 800 tok/s, NOT diluted by 20s pause)
-  r = computeEtaFromSamples(r.samples, 53000, limit, 27300, 'working', 14800);
-  assert.equal(fmtRate(r.rate), '800', 'first step of new turn reflects exact 3s step duration');
-
-  // 300ms later tool output inflates context (+3500 used, +0 out): keeps honest 800 tok/s (no spike or flicker)
-  r = computeEtaFromSamples(r.samples, 56500, limit, 27600, 'working', 14800);
-  assert.equal(fmtRate(r.rate), '800', 'tool-output context jump preserves last genuine output rate');
-
-  // 10s later still working on a slow shell tool (tokens unchanged): holds exact 800 tok/s instead of fake decay
-  r = computeEtaFromSamples(r.samples, 56500, limit, 37600, 'working', 14800);
-  assert.equal(fmtRate(r.rate), '800', 'no artificial live decay while waiting on tools');
-
-  // Slow step (+1800 out over 9s since t=27600 -> t=36600 -> actually next at t=46600, 19s from t=27600):
-  // test clean back-to-back steps from a fresh timeline too
-  let s = computeEtaFromSamples([], 50000, limit, 0, 'working', 10000);
-  s = computeEtaFromSamples(s.samples, 50500, limit, 9000, 'working', 11800);
-  assert.equal(fmtRate(s.rate), '200', 'reflects 9s slow step accurately');
-  s = computeEtaFromSamples(s.samples, 51000, limit, 12000, 'working', 14800);
-  assert.equal(fmtRate(s.rate), '1.0k', 'jumps immediately to 1.0k tok/s without dragging prior 9s slow step');
-
-  // Sub-second 400ms debounce tick (+400 out at t=12400) merges smoothly with the 3s step (3400 / 3.4s = 1.0k tok/s)
-  s = computeEtaFromSamples(s.samples, 51100, limit, 12400, 'working', 15200);
-  assert.equal(fmtRate(s.rate), '1.0k', 'sub-second debounce pair merges cleanly');
-
-  // Reverse split pair: used arrives at t=17400 (+4000 used, +0 out), then out arrives 300ms later at t=17700 (+1060 out)
-  // Merged span = 5.3s (17700 - 12400) -> 200 tok/s (NOT inflated 1060 / 1s = 1.1k!)
-  s = computeEtaFromSamples(s.samples, 55100, limit, 17400, 'working', 15200);
-  s = computeEtaFromSamples(s.samples, 55100, limit, 17700, 'working', 16260);
-  assert.equal(fmtRate(s.rate), '200', 'reverse split used->out pair merges across full step duration');
+  assert.equal(fmtTokens(850), '850');
+  assert.equal(fmtTokens(4500), '4.5k');
+  assert.equal(fmtTokens(82400), '82k');
+  assert.equal(fmtTokens(1048576), '1M');
 });
 
 // ---------- full-render goldens ----------
 const projDir = path.join(tmpHome, 'proj');
 fs.mkdirSync(projDir, { recursive: true });
-
-function seedState() {
-  const stateDir = path.join(tmpHome, '.config', 'agline');
-  fs.mkdirSync(stateDir, { recursive: true });
-  // burn samples: 64% → 100% of `used` over ~9 min → ETA 30m for pct 45,
-  // and an output rate of 169870 out tok / 8.93 min ≈ 19016/min ≈ 317 tok/s
-  const now = Date.now();
-  fs.writeFileSync(
-    path.join(stateDir, 'burn-state.json'),
-    JSON.stringify({
-      samples: [
-        { t: now - 540000, used: 301989, out: 10000 },
-        { t: now - 4000, used: 471859, out: 179870 },
-      ],
-    })
-  );
-}
 
 function fixedPayload(terminalWidth) {
   const now = Date.now();
@@ -381,7 +209,7 @@ function fixedPayload(terminalWidth) {
     cwd: projDir,
     model: { id: 'gemini-4-argon', display_name: 'Gemini 4 Argon (High)' },
     workspace: { current_dir: projDir },
-    version: '1.4.3',
+    version: '1.6.1',
     context_window: {
       context_window_size: 1048576,
       used_percentage: 45,
@@ -396,8 +224,15 @@ function fixedPayload(terminalWidth) {
   };
 }
 
-test('golden render at width 150: clean 4-zone layout with default line bar and opt-in tok/s', () => {
-  seedState();
+test('render is 100% stateless and performs zero disk writes', () => {
+  const cfgDir = path.join(tmpHome, '.config', 'agline');
+  fs.rmSync(cfgDir, { recursive: true, force: true });
+  const line = stripAnsi(render(fixedPayload(150)));
+  assert.ok(line.includes('━━━━━───── 45%'), line);
+  assert.equal(fs.existsSync(cfgDir), false, 'render() creates no state directory or files');
+});
+
+test('golden render at width 150: clean 4-zone layout with default line bar', () => {
   const line = stripAnsi(render(fixedPayload(150)));
   assert.ok(!line.includes('\n'), 'exactly one line');
   assert.ok(line.startsWith('Gemini 4 Argon │'), `effort suffix stripped, no brackets:\n${line}`);
@@ -405,28 +240,18 @@ test('golden render at width 150: clean 4-zone layout with default line bar and 
   assert.ok(line.includes('━━━━━───── 45%'), `default line hero bar + percent:\n${line}`);
   assert.ok(line.includes('5h 77%(2h46m)'), `5h quota with bound countdown:\n${line}`);
   assert.ok(line.includes('Wk 9%(3d4h)'), `weekly quota with bound countdown:\n${line}`);
-  assert.ok(line.includes('~30m'), `compact ETA inside context zone:\n${line}`);
-  assert.ok(!line.includes('tok/s'), `burn rate hidden by default:\n${line}`);
   assert.ok(line.includes(' │ '));
-
-  // Opt-in showBurnRate shows explicit tok/s unit
-  const withRate = stripAnsi(render(fixedPayload(150), { cfg: { showBurnRate: true } }));
-  assert.ok(withRate.includes('317 tok/s'), `opt-in burn rate carries explicit tok/s unit:\n${withRate}`);
 });
 
-test('golden render at width 70: burn rate and ETA fold before primary quota', () => {
-  seedState();
-  const line = stripAnsi(render(fixedPayload(70), { cfg: { showBurnRate: true } }));
+test('golden render at width 70: primary quota and countdowns survive', () => {
+  const line = stripAnsi(render(fixedPayload(70)));
   assert.ok(!line.includes('\n'));
-  assert.ok(vlen(render(fixedPayload(70), { cfg: { showBurnRate: true } })) <= 68);
-  assert.ok(!line.includes('tok/s'), `burn rate drops first:\n${line}`);
-  assert.ok(!line.includes('~30m'), `ETA drops second:\n${line}`);
+  assert.ok(vlen(render(fixedPayload(70))) <= 68);
   assert.ok(line.includes('Wk 9%'), `weekly quota survives:\n${line}`);
   assert.ok(line.includes('(2h46m)'), `5h countdown survives:\n${line}`);
 });
 
 test('golden render at width 54: weekly and countdowns dropped, hero context bar survives', () => {
-  seedState();
   const line = stripAnsi(render(fixedPayload(54)));
   assert.ok(!line.includes('\n'));
   assert.ok(vlen(render(fixedPayload(54))) <= 52);
@@ -436,7 +261,6 @@ test('golden render at width 54: weekly and countdowns dropped, hero context bar
 });
 
 test('natural-width percent: single space before %, no padding', () => {
-  seedState();
   const mk = (pct) =>
     stripAnsi(
       render({
@@ -453,7 +277,6 @@ test('natural-width percent: single space before %, no padding', () => {
 });
 
 test('render with a non-Gemini model leads with the 3p quota buckets', () => {
-  seedState();
   const now = Date.now();
   const line = stripAnsi(
     render({
@@ -473,7 +296,6 @@ test('render with a non-Gemini model leads with the 3p quota buckets', () => {
 });
 
 test('render falls back to whichever quota family exists', () => {
-  seedState();
   const now = Date.now();
   const line = stripAnsi(
     render({
@@ -499,26 +321,30 @@ function fixedPayloadBoth(terminalWidth) {
 }
 
 test('secondary quota family renders as ultra-compact 3p 100%/2% ratio with no countdowns', () => {
-  seedState();
   const line = stripAnsi(render(fixedPayloadBoth(140)));
   assert.ok(line.includes('│ 3p 100%/2%'), `compact secondary ratio:\n${line}`);
   assert.ok(line.includes('5h 77%(2h46m) · Wk 9%(3d4h)'), 'primary family keeps bound countdowns');
 });
 
-test('secondary quota folds before ETA and weekly as the width shrinks', () => {
-  seedState();
-  const at80 = stripAnsi(render(fixedPayloadBoth(80)));
-  assert.ok(!at80.includes('3p '), `secondary family dropped at 80:\n${at80}`);
-  assert.ok(!at80.includes('/s'), `burn rate dropped first:\n${at80}`);
-  assert.ok(at80.includes('~30m'), `ETA still present:\n${at80}`);
-  assert.ok(at80.includes('Wk 9%'), `primary weekly still present:\n${at80}`);
-  const at70 = stripAnsi(render(fixedPayloadBoth(70)));
-  assert.ok(!at70.includes('~30m'), `ETA folds after secondary:\n${at70}`);
-  assert.ok(at70.includes('5h 77%(2h46m)'));
+test('secondary quota folds before primary tokens and weekly as the width shrinks', () => {
+  const p = {
+    ...fixedPayloadBoth(86),
+    model: { id: 'Gemini Neon (XHigh)', display_name: 'Gemini Neon (XHigh)', effort: 'xhigh' },
+    context_window: {
+      total_input_tokens: 247198,
+      context_window_size: 1048576,
+      used_percentage: 48.280859375,
+      current_usage: { input_tokens: 15706, cache_read_input_tokens: 248878 },
+    },
+  };
+  const at86 = stripAnsi(render(p));
+  assert.ok(!at86.includes('3p '), `secondary family dropped at 86:\n${at86}`);
+  assert.ok(at86.includes('Wk 9%'), `primary weekly still present:\n${at86}`);
+  assert.ok(at86.includes('5h 77%(2h46m)'), `5h countdown still present:\n${at86}`);
 });
 
 test('showSecondaryQuota: false hides the other family even on a wide terminal', () => {
-  seedState();
+  fs.mkdirSync(path.join(tmpHome, '.config', 'agline'), { recursive: true });
   fs.writeFileSync(
     path.join(tmpHome, '.config', 'agline', 'config.json'),
     JSON.stringify({ showSecondaryQuota: false })
@@ -530,187 +356,6 @@ test('showSecondaryQuota: false hides the other family even on a wide terminal',
   } finally {
     fs.rmSync(path.join(tmpHome, '.config', 'agline', 'config.json'), { force: true });
   }
-});
-
-test('render tracks full token usage (cache_read_input_tokens / total_input_tokens) without false compaction reset, and reports honest opt-in output tok/s', () => {
-  const stateDir = path.join(tmpHome, '.config', 'agline');
-  fs.mkdirSync(stateDir, { recursive: true });
-  const now = Date.now();
-  // Step 1 finished 4s ago at 80,000 total context tokens and 129,600 cumulative output tokens
-  fs.writeFileSync(
-    path.join(stateDir, 'burn-state.json'),
-    JSON.stringify({
-      samples: [{ t: now - 4000, used: 80000, out: 129600 }],
-    })
-  );
-  // Step 2 finishes now: uncached input+output is only 2,400 (< 70% of 6,000),
-  // full context grew to 82,400 (+2,400), and output grew by +2,400 in 4s = 600 tok/s.
-  const line = stripAnsi(
-    render(
-      {
-        ...fixedPayload(160),
-        context_window: {
-          total_input_tokens: 82400,
-          total_output_tokens: 132000,
-          context_window_size: 1000000,
-          used_percentage: 8.24,
-          remaining_percentage: 91.76,
-          current_usage: {
-            input_tokens: 1800,
-            output_tokens: 600,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 80000,
-          },
-        },
-      },
-      { cfg: { showBurnRate: true } }
-    )
-  );
-  assert.ok(line.includes('600 tok/s'), `expected honest 600 tok/s in:\n${line}`);
-  const saved = JSON.parse(fs.readFileSync(path.join(stateDir, 'burn-state.json'), 'utf8'));
-  assert.equal(saved.samples.length, 2, 'burn-state did not falsely reset on smaller uncached step delta');
-  assert.equal(saved.samples[1].used, 82400);
-});
-
-test('concurrent sessions with different session_id do not clobber burn-state samples', () => {
-  const stateDir = path.join(tmpHome, '.config', 'agline');
-  fs.mkdirSync(stateDir, { recursive: true });
-  const now = Date.now();
-  fs.writeFileSync(
-    path.join(stateDir, 'burn-state.json'),
-    JSON.stringify({
-      samples: [],
-      sessions: {
-        'sess-small': [{ t: now - 4000, used: 60000, out: 10000 }],
-        'sess-large': [{ t: now - 5000, used: 180000, out: 50000 }],
-      },
-    })
-  );
-
-  // Larger session updates (+3,000 out in 5s = 600 tok/s)
-  const lineLarge = stripAnsi(
-    render(
-      {
-        ...fixedPayload(160),
-        session_id: 'sess-large',
-        context_window: {
-          total_input_tokens: 183000,
-          total_output_tokens: 53000,
-          context_window_size: 1000000,
-          used_percentage: 18.3,
-        },
-      },
-      { cfg: { showBurnRate: true } }
-    )
-  );
-  assert.ok(lineLarge.includes('600 tok/s'), `expected 600 tok/s for sess-large:\n${lineLarge}`);
-
-  // Smaller session updates (+2,000 out in 4s = 500 tok/s) without triggering <70% reset against 183,000
-  const lineSmall = stripAnsi(
-    render(
-      {
-        ...fixedPayload(160),
-        session_id: 'sess-small',
-        context_window: {
-          total_input_tokens: 62000,
-          total_output_tokens: 12000,
-          context_window_size: 1000000,
-          used_percentage: 6.2,
-        },
-      },
-      { cfg: { showBurnRate: true } }
-    )
-  );
-  assert.ok(lineSmall.includes('500 tok/s'), `expected 500 tok/s for sess-small:\n${lineSmall}`);
-});
-
-test('high-thinking output throughput (total_output_tokens) + steady hold + effort/tokens/cache/mode/art badges + active folding', () => {
-  // 1) Separate ETA (context growth) from tok/s (total_output_tokens throughput) without fake decay
-  const limit = 1000000;
-  let r = computeEtaFromSamples([], 70000, limit, 0, 'working', 130000);
-  // 10s later: context grew by +2,000 (72,000), thinking/output grew by +10,000 (140,000) -> 1.0k tok/s
-  r = computeEtaFromSamples(r.samples, 72000, limit, 10000, 'working', 140000);
-  assert.equal(fmtRate(r.rate), '1.0k', 'rate reflects 10k output/thinking burst in 10s');
-  // 10s later while still working on next step (tokens unchanged): holds exact 1.0k instead of fake decay
-  r = computeEtaFromSamples(r.samples, 72000, limit, 20000, 'working', 140000);
-  assert.equal(fmtRate(r.rate), '1.0k', 'holds completed step rate while waiting on tools');
-
-  // 2) Helpers: fmtEffort, fmtTokens, fmtMode
-  assert.equal(fmtEffort({ effort: 'high' }), 'H');
-  assert.equal(fmtEffort({ effort: 'medium' }), 'M');
-  assert.equal(fmtEffort({}), null);
-  assert.equal(fmtTokens(850), '850');
-  assert.equal(fmtTokens(4500), '4.5k');
-  assert.equal(fmtTokens(82400), '82k');
-  assert.equal(fmtTokens(1048576), '1M');
-  assert.deepEqual(fmtMode({ cycle_mode: 'accept-edits', artifact_count: 7 }), {
-    mode: 'auto-edit',
-    art: 'art:7',
-  });
-
-  // 3) Full render with effort, token count, cache hit %, mode, artifact count, and opt-in tok/s
-  const stateDir = path.join(tmpHome, '.config', 'agline');
-  const now = Date.now();
-  fs.writeFileSync(
-    path.join(stateDir, 'burn-state.json'),
-    JSON.stringify({
-      samples: [],
-      sessions: {
-        'sess-149': [{ t: now - 5000, used: 80000, out: 140000 }],
-      },
-    })
-  );
-  const full149 = stripAnsi(
-    render(
-      {
-        ...fixedPayloadBoth(160),
-        session_id: 'sess-149',
-        agent_state: 'working',
-        model: { id: 'Gemini 4 Argon (High)', display_name: 'Gemini 4 Argon (High)', effort: 'high' },
-        cycle_mode: 'accept-edits',
-        artifact_count: 5,
-        context_window: {
-          total_input_tokens: 82500,
-          total_output_tokens: 145000,
-          context_window_size: 1048576,
-          used_percentage: 7.87,
-          current_usage: {
-            input_tokens: 2500,
-            output_tokens: 5000,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 80000,
-          },
-        },
-      },
-      { cfg: { showBurnRate: true } }
-    )
-  );
-  assert.ok(full149.includes('Gemini 4 Argon · H │'), `effort inline:\n${full149}`);
-  assert.ok(full149.includes('auto-edit'), `mode inline:\n${full149}`);
-  assert.ok(full149.includes('art:5'), `artifact count:\n${full149}`);
-  assert.ok(full149.includes('83k · ⚡97%'), `context tokens + cache hit %:\n${full149}`);
-  assert.ok(full149.includes('1.0k tok/s'), `output throughput 5000 tok / 5s = 1.0k tok/s:\n${full149}`);
-
-  // 4) Active folding priority: when agent_state === 'working' and showBurnRate is enabled
-  //    at tight width (96), secondary quota (3p) folds BEFORE opt-in tok/s!
-  const active96 = stripAnsi(
-    render(
-      {
-        ...fixedPayloadBoth(96),
-        session_id: 'sess-149',
-        agent_state: 'working',
-        context_window: {
-          total_input_tokens: 82500,
-          total_output_tokens: 145000,
-          context_window_size: 1048576,
-          used_percentage: 7.87,
-        },
-      },
-      { cfg: { showBurnRate: true } }
-    )
-  );
-  assert.ok(active96.includes('tok/s'), `active working state keeps opt-in tok/s at width 96:\n${active96}`);
-  assert.ok(!active96.includes('3p '), `secondary quota folded first while working:\n${active96}`);
 });
 
 test('gitInfo discovers .git from a repository subdirectory and via projectDir fallback', () => {
@@ -1097,66 +742,7 @@ test('corrupt settings.json: install also refuses to overwrite', () => {
   assert.equal(fs.readFileSync(settingsPathOf(home), 'utf8'), 'garbage{', 'file untouched');
 });
 
-// ---------- agy-guardian health badge ----------
-const guardianHealthFile = path.join(tmpHome, '.config', 'agy-guardian', 'health.json');
-function writeGuardianHealth(sessions) {
-  fs.mkdirSync(path.dirname(guardianHealthFile), { recursive: true });
-  fs.writeFileSync(guardianHealthFile, JSON.stringify({ version: 1, sessions }, null, 2));
-}
-
-test('agy-guardian health badge: ok / warn / critical / 400 / stale / toggle', () => {
-  const now = Date.now();
-  writeGuardianHealth({
-    'sess-short': { level: 'ok', action: 'ok', steps: 20, updatedAt: now },
-    'sess-mid': { level: 'ok', action: 'ok', steps: 140, updatedAt: now },
-    'sess-warn': { level: 'warn', action: 'compact', steps: 320, updatedAt: now },
-    'sess-crit': { level: 'critical', action: 'handoff', steps: 520, updatedAt: now },
-    'sess-400': { level: 'critical', action: 'handoff', steps: 745, error400Count: 2, updatedAt: now },
-    'sess-stale': { level: 'critical', action: 'handoff', steps: 600, updatedAt: now - 30 * 3600 * 1000 },
-  });
-
-  const base = (sid, pct = 40, width = 140) => ({
-    session_id: sid,
-    model: { display_name: 'Gemini 4 Neon' },
-    cwd: tmpHome,
-    terminal_width: width,
-    context_window: { used_percentage: pct, context_window_size: 200000 },
-  });
-
-  const shortOut = stripAnsi(render(base('sess-short')));
-  assert.ok(!shortOut.includes('20'), 'short ok session stays clean');
-
-  // Healthy sessions (level === 'ok') stay quiet even at high step counts (no ambiguous "140s")
-  const midOut = stripAnsi(render(base('sess-mid')));
-  assert.ok(!midOut.includes('140s') && !midOut.includes('140 steps'), `healthy ok session stays quiet: ${midOut}`);
-
-  // warn supersedes duplicate contextCritical /compact badge and uses clear "steps" label
-  const warnOut = stripAnsi(render(base('sess-warn', 90)));
-  assert.ok(warnOut.includes('⚠️ 320 steps · /compact'), `expected warn badge in ${warnOut}`);
-  assert.equal((warnOut.match(/\/compact/g) || []).length, 1, 'no duplicate /compact');
-
-  // critical shows /handoff instead of /compact even at high context %
-  const critOut = stripAnsi(render(base('sess-crit', 92)));
-  assert.ok(critOut.includes('⚠️ 520 steps · /handoff'), `expected critical handoff in ${critOut}`);
-  assert.ok(!critOut.includes('/compact'), 'critical should not suggest /compact');
-
-  // 400 error shows 400 · /new
-  const err400Out = stripAnsi(render(base('sess-400', 92)));
-  assert.ok(err400Out.includes('⚠️ 400 · /new'), `expected 400 badge in ${err400Out}`);
-
-  // stale entry (>24h) ignored
-  assert.equal(readGuardianHealth('sess-stale'), null);
-
-  // narrow width drops steps (dropBadges) while keeping the critical /handoff badge
-  const narrowCrit = stripAnsi(render(base('sess-crit', 40, 70)));
-  assert.ok(narrowCrit.includes('⚠️ /handoff'), `narrow critical keeps /handoff: ${narrowCrit}`);
-  assert.ok(!narrowCrit.includes('520 steps'), `narrow critical drops 520 steps: ${narrowCrit}`);
-
-  // clean up so later tests see a pristine home
-  fs.rmSync(path.dirname(guardianHealthFile), { recursive: true, force: true });
-});
-
-// ---------- agy 1.5.30–1.6.1 protocol adaptations ----------
+// ---------- agy 1.5.30–1.6.x protocol adaptations ----------
 test('resolveContextCeiling infers auto-compaction ceiling and snaps near-raw windows', () => {
   // Real agy 1.6.1 payload: 247,198 / 48.280859375% = 512,000 exact on 1M raw window
   assert.equal(resolveContextCeiling(247198, 48.280859375, 1048576), 512000);
@@ -1169,33 +755,10 @@ test('resolveContextCeiling infers auto-compaction ceiling and snaps near-raw wi
   assert.equal(resolveContextCeiling(10000, 0, 200000), 200000);
 });
 
-test('agy 1.6.x ceiling-aligned context: used/ceiling label, accurate ETA, calm auto-compact cues, and XHigh badge', () => {
-  const stateDir = path.join(tmpHome, '.config', 'agline');
-  fs.mkdirSync(stateDir, { recursive: true });
-  const now = Date.now();
-  // Grew 40,000 tokens over 2 min = 20,000 tok/min.
-  // At 471,040 / 512,000 (92%), remaining to auto-compact is 40,960 -> ETA ~2m (NOT ~29m against 1M!)
-  fs.writeFileSync(
-    path.join(stateDir, 'burn-state.json'),
-    JSON.stringify({
-      samples: [],
-      sessions: {
-        'sess-161-92': [
-          { t: now - 120000, used: 431040, out: 10000 },
-          { t: now - 5000, used: 471040, out: 11000 },
-        ],
-        'sess-161-102': [
-          { t: now - 120000, used: 482240, out: 10000 },
-          { t: now - 5000, used: 522240, out: 11000 },
-        ],
-      },
-    })
-  );
-
+test('agy 1.6.x ceiling-aligned context: used/ceiling label, cache %, calm auto-compact cues, and XHigh badge', () => {
   const line92 = stripAnsi(
     render({
-      ...fixedPayloadBoth(220),
-      session_id: 'sess-161-92',
+      ...fixedPayloadBoth(180),
       agent_state: 'working',
       model: { id: 'Gemini Neon (XHigh)', display_name: 'Gemini Neon (XHigh)', effort: 'xhigh' },
       context_window: {
@@ -1210,14 +773,12 @@ test('agy 1.6.x ceiling-aligned context: used/ceiling label, accurate ETA, calm 
   );
   assert.ok(line92.includes('Gemini Neon · XH │'), `XHigh deduplicated:\n${line92}`);
   assert.ok(!line92.includes('(XHigh)'), `no duplicate (XHigh):\n${line92}`);
-  assert.ok(line92.includes('92% 471k/512k · ⚡98% · ~2m'), `ceiling-aligned context + accurate ETA:\n${line92}`);
-  assert.ok(line92.includes('auto-compact'), `calm auto-compact cue:\n${line92}`);
+  assert.ok(line92.includes('92% 471k/512k · ⚡98% · auto-compact'), `ceiling-aligned context + cache + cue:\n${line92}`);
   assert.ok(!line92.includes('⚠️ /compact'), `no alarmist manual warning:\n${line92}`);
 
   const line102 = stripAnsi(
     render({
-      ...fixedPayloadBoth(220),
-      session_id: 'sess-161-102',
+      ...fixedPayloadBoth(180),
       agent_state: 'working',
       model: { id: 'Gemini Neon (XHigh)', display_name: 'Gemini Neon (XHigh)', effort: 'xhigh' },
       context_window: {
@@ -1229,9 +790,7 @@ test('agy 1.6.x ceiling-aligned context: used/ceiling label, accurate ETA, calm 
       },
     })
   );
-  assert.ok(line102.includes('102% 522k/512k'), `past-ceiling ratio:\n${line102}`);
-  assert.ok(line102.includes('compacting'), `past-ceiling imminent compact cue:\n${line102}`);
-  assert.ok(!line102.includes('~'), `no bogus ETA once past auto-compaction ceiling:\n${line102}`);
+  assert.ok(line102.includes('102% 522k/512k · compacting'), `past-ceiling ratio + compacting cue:\n${line102}`);
 });
 
 test('Orchestrator and Gemini family names select gemini quota; disabled buckets skipped; remaining_amount supported', () => {
@@ -1264,70 +823,57 @@ test('Orchestrator and Gemini family names select gemini quota; disabled buckets
   assert.equal(sec, '3p 100%/15%');
 });
 
-test('agy 1.5.x–1.6.1 runtime signals: subagents, tasks, queue, sandbox, confirm, error, vim, vcs fallback, cost', () => {
-  assert.deepEqual(
-    fmtTasks({
-      subagents: [{ status: 'running' }, { status: 'completed' }, { status: 'running' }],
-      task_count: 3,
-      pending_input_count: 2,
-      needs_you_count: 2,
-      sandbox: { enabled: true },
-      tool_confirmation_pending: true,
-    }),
-    { sub: 'sub:2', bg: 'bg:3', queued: 'q:2', needsYou: '●2', sandbox: true, confirm: true }
-  );
-  assert.equal(fmtVim({ vim: { mode: 'VISUAL LINE' } }), 'V-L');
-  assert.equal(fmtCost({ total_usd: 0.4213 }), '$0.42');
-  assert.equal(fmtCost({ total_usd: 0.0042 }), '$0.004');
-  assert.equal(fmtCost({ total_usd: 0 }), null);
-
+test('non-git VCS fallback and error glyph stay clean without noisy workspace badges', () => {
   const line = stripAnsi(
-    render({
-      ...fixedPayload(220),
-      agent_state: 'working',
-      sandbox: { enabled: true },
-      tool_confirmation_pending: true,
-      vim: { mode: 'NORMAL' },
-      subagents: [{ name: 'w1', status: 'running' }],
-      task_count: 2,
-      pending_input_count: 1,
-      vcs: { type: 'jj', branch: 'feat-x', dirty: true },
-    })
+    render(
+      {
+        ...fixedPayload(180),
+        agent_state: 'working',
+        cycle_mode: 'accept-edits',
+        sandbox: { enabled: true },
+        tool_confirmation_pending: true,
+        vim: { mode: 'NORMAL' },
+        subagents: [{ name: 'w1', status: 'running' }],
+        task_count: 2,
+        pending_input_count: 1,
+        artifact_count: 4,
+        vcs: { type: 'jj', branch: 'feat-x', dirty: true },
+      },
+      { spinnerFrame: 0 }
+    )
   );
-  assert.ok(line.startsWith('! Gemini 4 Argon │'), `confirm lead glyph:\n${line}`);
+  assert.ok(line.startsWith('◐ Gemini 4 Argon │'), `clean working spinner:\n${line}`);
   assert.ok(line.includes('jj:feat-x*'), `non-git VCS fallback:\n${line}`);
-  assert.ok(line.includes(' sbx '), `sandbox token:\n${line}`);
-  assert.ok(line.includes(' NOR '), `vim token:\n${line}`);
-  assert.ok(line.includes('sub:1 bg:2 q:1'), `task counters:\n${line}`);
-  assert.ok(line.includes('│ confirm │'), `confirm segment:\n${line}`);
+  assert.ok(!line.includes('bg:') && !line.includes('q:') && !line.includes('confirm'), `no cryptic/duplicate badges:\n${line}`);
+  assert.ok(!line.includes('sbx') && !line.includes('art:') && !line.includes('sub:'), `workspace stays pure:\n${line}`);
 
   const errLine = stripAnsi(render({ ...fixedPayload(140), agent_state: 'error' }));
   assert.ok(errLine.startsWith('× Gemini 4 Argon │'), `error lead glyph:\n${errLine}`);
 });
 
-test('full v0.5.0 line fits cleanly in 140 cols without losing context tokens or secondary quota', () => {
-  const line140 = stripAnsi(
-    render({
-      ...fixedPayloadBoth(140),
-      session_id: 'sess-fold-140',
-      agent_state: 'working',
-      model: { id: 'Gemini Neon (XHigh)', display_name: 'Gemini Neon (XHigh)', effort: 'xhigh' },
-      cycle_mode: 'accept-edits',
-      context_window: {
-        total_input_tokens: 247198,
-        total_output_tokens: 50695,
-        context_window_size: 1048576,
-        used_percentage: 48.280859375,
-        current_usage: { input_tokens: 15706, cache_read_input_tokens: 248878, output_tokens: 1085 },
+test('full v0.6.0 line fits cleanly in 120 cols without losing context tokens or secondary quota', () => {
+  const line120 = stripAnsi(
+    render(
+      {
+        ...fixedPayloadBoth(120),
+        agent_state: 'working',
+        model: { id: 'Gemini Neon (XHigh)', display_name: 'Gemini Neon (XHigh)', effort: 'xhigh' },
+        context_window: {
+          total_input_tokens: 247198,
+          context_window_size: 1048576,
+          used_percentage: 48.280859375,
+          current_usage: { input_tokens: 15706, cache_read_input_tokens: 248878 },
+        },
       },
-    })
+      { spinnerFrame: 0 }
+    )
   );
-  assert.ok(line140.includes('247k/512k · ⚡94%'), `context tokens/ceiling fit at 140:\n${line140}`);
-  assert.ok(line140.includes('3p 100%/2%'), `compact secondary quota also fits at 140:\n${line140}`);
-  assert.ok(vlen(line140) <= 138, `within 140-col budget (${vlen(line140)}):\n${line140}`);
+  assert.ok(line120.includes('247k/512k · ⚡94%'), `context tokens/ceiling fit at 120:\n${line120}`);
+  assert.ok(line120.includes('3p 100%/2%'), `compact secondary quota fits at 120:\n${line120}`);
+  assert.ok(vlen(line120) <= 118, `within 120-col budget (${vlen(line120)}):\n${line120}`);
 });
 
-// ---------- v0.4.0: per-session files, CJK width, bar styles, themes, vcs.dirty, CLI ----------
+// ---------- CJK width, bar styles, themes, vcs.dirty, config, CLI ----------
 test('vlen and truncateAnsi accurately measure CJK, fullwidth, and combining characters', () => {
   assert.equal(isWideCodePoint('量'.codePointAt(0)), true);
   assert.equal(vlen('量化策略'), 8);
@@ -1339,7 +885,8 @@ test('vlen and truncateAnsi accurately measure CJK, fullwidth, and combining cha
   assert.equal(vlen(cut), 7);
 });
 
-test('bar styles (line, blocks, smooth, dots) and renderBar seamless smooth track maintain exact width with zero mid-bar gap', () => {
+test('bar styles (line, blocks, smooth) and renderBar seamless smooth track maintain exact width with zero mid-bar gap', () => {
+  assert.deepEqual(BAR_STYLES, ['line', 'blocks', 'smooth']);
   for (const style of BAR_STYLES) {
     for (const pct of [0, 1, 7, 13, 42, 48, 89, 99, 100, 137]) {
       const b = bar(pct, 10, style);
@@ -1352,8 +899,6 @@ test('bar styles (line, blocks, smooth, dots) and renderBar seamless smooth trac
   assert.equal(bar(48, 10, 'smooth').empty, '░░░░░');
   assert.equal(bar(100, 10, 'smooth').filled, '██████████');
   assert.equal(bar(0, 10, 'smooth').empty, '░░░░░░░░░░');
-  assert.equal(bar(50, 6, 'dots').filled, '●●●');
-  assert.equal(bar(50, 6, 'dots').empty, '○○○');
 
   // renderBar('smooth') on themes with known polarity uses background rail on partial + empty (no black gap)
   const tokyoTh = resolveTheme('tokyo', { forceTruecolor: true });
@@ -1387,54 +932,6 @@ test('theme engine: auto/light avoid 97 bright-white; tokyo uses truecolor when 
   assert.equal(supportsTruecolor({ COLORTERM: 'truecolor' }), true);
   assert.equal(supportsTruecolor({ TERM_PROGRAM: 'ghostty' }), true);
   assert.equal(supportsTruecolor({}), false);
-});
-
-test('per-session burn files isolate concurrent sessions without touching shared burn-state.json', () => {
-  const sidA = 'iso-session-a';
-  const sidB = 'iso-session-b';
-  const fileA = sessionBurnPath(sidA);
-  const fileB = sessionBurnPath(sidB);
-  fs.rmSync(fileA, { force: true });
-  fs.rmSync(fileB, { force: true });
-  const now = Date.now();
-  fs.mkdirSync(path.dirname(fileA), { recursive: true });
-  fs.writeFileSync(fileA, JSON.stringify({ samples: [{ t: now - 4000, used: 50000, out: 10000 }] }));
-  fs.writeFileSync(fileB, JSON.stringify({ samples: [{ t: now - 4000, used: 200000, out: 40000 }] }));
-
-  const outA = stripAnsi(
-    render(
-      {
-        ...fixedPayload(160),
-        session_id: sidA,
-        context_window: {
-          total_input_tokens: 52000,
-          total_output_tokens: 12000,
-          context_window_size: 1000000,
-          used_percentage: 5.2,
-        },
-      },
-      { cfg: { showBurnRate: true } }
-    )
-  );
-  const outB = stripAnsi(
-    render(
-      {
-        ...fixedPayload(160),
-        session_id: sidB,
-        context_window: {
-          total_input_tokens: 204000,
-          total_output_tokens: 44000,
-          context_window_size: 1000000,
-          used_percentage: 20.4,
-        },
-      },
-      { cfg: { showBurnRate: true } }
-    )
-  );
-  assert.ok(outA.includes('500 tok/s'), `session A isolated:\n${outA}`);
-  assert.ok(outB.includes('1.0k tok/s'), `session B isolated:\n${outB}`);
-  assert.equal(JSON.parse(fs.readFileSync(fileA, 'utf8')).samples.at(-1).used, 52000);
-  assert.equal(JSON.parse(fs.readFileSync(fileB, 'utf8')).samples.at(-1).used, 204000);
 });
 
 test('payload vcs.dirty overrides .git mtime heuristic while preserving diverged ⇅', () => {
@@ -1471,41 +968,32 @@ test('payload vcs.dirty overrides .git mtime heuristic while preserving diverged
   assert.ok(dirtyLine.includes(' main* ⇅ │'), `dirty=true + diverged:\n${dirtyLine}`);
 });
 
-test('needs_you_count renders high-priority ●N badge and custom AGLINE_HEALTH_FILE works', () => {
-  const customHealth = path.join(tmpHome, 'custom-health.json');
-  fs.writeFileSync(
-    customHealth,
-    JSON.stringify({
-      sessions: { 'sess-ext': { level: 'warn', action: 'compact', steps: 250, updatedAt: Date.now() } },
-    })
-  );
-  const prevEnv = process.env.AGLINE_HEALTH_FILE;
-  process.env.AGLINE_HEALTH_FILE = customHealth;
-  try {
-    const out = stripAnsi(
-      render({
-        ...fixedPayload(160),
-        session_id: 'sess-ext',
-        needs_you_count: 3,
-      })
-    );
-    assert.ok(out.includes('●3'), `needs_you badge present:\n${out}`);
-    assert.ok(out.includes('⚠️ 250 steps · /compact'), `custom health file read:\n${out}`);
-  } finally {
-    if (prevEnv === undefined) delete process.env.AGLINE_HEALTH_FILE;
-    else process.env.AGLINE_HEALTH_FILE = prevEnv;
-    fs.rmSync(customHealth, { force: true });
-  }
-});
-
-test('compareSemver and validateConfig handle theme, barStyle, and legacy quotaBarWidth', () => {
-  assert.equal(compareSemver('0.5.0', '0.4.0'), 1);
-  assert.equal(compareSemver('0.5.0', '0.5.0'), 0);
-  assert.equal(compareSemver('0.4.9', '0.5.0'), -1);
+test('compareSemver and validateConfig tolerate legacy pre-0.6 keys and reject invalid values', () => {
+  assert.equal(compareSemver('0.6.0', '0.5.0'), 1);
+  assert.equal(compareSemver('0.6.0', '0.6.0'), 0);
+  assert.equal(compareSemver('0.5.9', '0.6.0'), -1);
   assert.equal(compareSemver('v1.0.0', '0.9.9'), 1);
-  assert.deepEqual(validateConfig({ theme: 'tokyo', barStyle: 'smooth', quotaBarWidth: 6 }), []);
+  assert.deepEqual(
+    validateConfig({
+      theme: 'tokyo',
+      barStyle: 'smooth',
+      quotaBarWidth: 6,
+      showStreak: true,
+      showEta: true,
+      showBurnRate: false,
+      burnWindowMs: 2500,
+      showHealth: true,
+      showCost: false,
+      showEffort: true,
+      showContextTokens: true,
+      showMode: true,
+      showTasks: true,
+    }),
+    []
+  );
   assert.equal(validateConfig({ theme: 'neon-bogus' }).length, 1);
-  assert.equal(validateConfig({ barStyle: 'invalid' }).length, 1);
+  assert.equal(validateConfig({ barStyle: 'dots' }).length, 1);
+  assert.equal(validateConfig({ bogusKey: 1 }).length, 1);
 });
 
 test('CLI subcommands: preview, theme, config, and install live preview work end-to-end in isolated HOME', () => {
@@ -1514,15 +1002,14 @@ test('CLI subcommands: preview, theme, config, and install live preview work end
   const ins = runCli(home, ['install']);
   assert.equal(ins.status, 0, ins.stderr);
   assert.ok(ins.stdout.includes('Preview:'), 'install shows immediate live preview');
-  assert.ok(ins.stdout.includes('247k/512k'), 'install preview renders v0.5 statusline');
+  assert.ok(ins.stdout.includes('247k/512k'), 'install preview renders v0.6 statusline');
 
   const p = runCli(home, ['preview', '--width', '140']);
   assert.equal(p.status, 0, p.stderr);
-  assert.ok(p.stdout.includes('agline 0.5.3 preview'), p.stdout);
+  assert.ok(p.stdout.includes('agline 0.6.0 preview'), p.stdout);
   assert.ok(p.stdout.includes('━━━━━─────'), p.stdout);
   assert.ok(p.stdout.includes('247k/512k'), p.stdout);
   assert.ok(p.stdout.includes('auto-compact'), p.stdout);
-  assert.ok(p.stdout.includes('●2'), p.stdout);
   assert.ok(p.stdout.includes('3p 100%/15%'), p.stdout);
 
   const pt = runCli(home, ['preview', '--all-themes', '--width', '140']);
@@ -1546,5 +1033,5 @@ test('CLI subcommands: preview, theme, config, and install live preview work end
   assert.equal(cfgReset.status, 0, cfgReset.stderr);
   assert.equal(runCli(home, ['config', 'theme']).stdout.trim(), '"auto"');
   assert.equal(runCli(home, ['config', 'barStyle']).stdout.trim(), '"line"');
-  assert.equal(runCli(home, ['config', 'showBurnRate']).stdout.trim(), 'false');
+  assert.equal(runCli(home, ['config', 'showQuota']).stdout.trim(), 'true');
 });
