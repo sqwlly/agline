@@ -10,7 +10,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 
 const HOME = os.homedir();
 const CONFIG_DIR = path.join(HOME, '.config', 'agline');
@@ -34,9 +34,8 @@ const BAR_STYLES = ['blocks', 'smooth', 'dots'];
 
 const DEFAULTS = {
   theme: 'auto',
-  barStyle: 'blocks',
+  barStyle: 'smooth',
   barWidth: 10,
-  quotaBarWidth: 6,
   maxWidth: null,
   contextWarning: 70,
   contextCritical: 85,
@@ -449,7 +448,6 @@ function loadConfig() {
   }
   const numeric = {
     barWidth: [1, 100],
-    quotaBarWidth: [1, 100],
     contextWarning: [0, 100],
     contextCritical: [0, 100],
     burnWindowMs: [0, 120000],
@@ -877,12 +875,24 @@ function selectQuotaFamily(modelName, fams, modelId = '') {
   return fams.has(prefer) ? prefer : fams.keys().next().value;
 }
 
-function quotaBlock(q, label, cfg, opts, th = resolveTheme(cfg?.theme)) {
+function quotaValue(q, th, { calmHealthy = false } = {}) {
   if (!q || typeof q !== 'object' || q.disabled === true) return null;
-  const hasFrac = typeof q.remaining_fraction === 'number' && Number.isFinite(q.remaining_fraction);
-  const hasAmt =
-    typeof q.remaining_amount === 'number' && Number.isFinite(q.remaining_amount) && q.remaining_amount >= 0;
-  if (!hasFrac && !hasAmt) return null;
+  if (typeof q.remaining_fraction === 'number' && Number.isFinite(q.remaining_fraction)) {
+    const pct = Math.round(Math.max(0, Math.min(1, q.remaining_fraction)) * 100);
+    const fn =
+      pct > 40 ? (calmHealthy ? th.ok : th.okBold) : pct > 20 ? th.warnBold : th.critBold;
+    return fn(`${pct}%`);
+  }
+  if (typeof q.remaining_amount === 'number' && Number.isFinite(q.remaining_amount) && q.remaining_amount >= 0) {
+    const amt = fmtTokens(q.remaining_amount) ?? String(Math.round(q.remaining_amount));
+    return th.amt(amt);
+  }
+  return null;
+}
+
+function quotaBlock(q, label, cfg, opts, th = resolveTheme(cfg?.theme)) {
+  const val = quotaValue(q, th);
+  if (!val) return null;
 
   const now = Date.now();
   let resetMs = null;
@@ -898,22 +908,22 @@ function quotaBlock(q, label, cfg, opts, th = resolveTheme(cfg?.theme)) {
   let countdown = null;
   if (resetMs !== null && resetMs > 0) countdown = fmtCountdown(resetMs);
 
-  let s;
-  if (hasFrac) {
-    const frac = Math.max(0, Math.min(1, q.remaining_fraction));
-    // A reset_time in the past means the bucket has not refreshed yet: show the
-    // real remaining_fraction and no countdown (do not fake 100%).
-    const pct = Math.round(frac * 100);
-    const barFn = pct > 40 ? th.ok : pct > 20 ? th.warn : th.crit;
-    const pctFn = pct > 40 ? th.okBold : pct > 20 ? th.warnBold : th.critBold;
-    const b = bar(pct, cfg.quotaBarWidth, cfg.barStyle);
-    s = `${th.muted(label)} ${barFn(b.filled)}${th.muted(b.empty)} ${pctFn(`${pct}%`)}`;
-  } else {
-    const amt = fmtTokens(q.remaining_amount) ?? String(Math.round(q.remaining_amount));
-    s = `${th.muted(label)} ${th.amt(amt)}`;
-  }
-  if (countdown && !opts.dropCountdowns) s += ` ${th.muted('·')} ${th.muted(countdown)}`;
+  // Bind reset countdown tightly to its percentage with parentheses so 5h and
+  // Wk countdowns can never visually drift into each other.
+  let s = `${th.muted(label)} ${val}`;
+  if (countdown && !opts.dropCountdowns) s += th.muted(`(${countdown})`);
   return s;
+}
+
+// Compact secondary quota family: "3p 100%/15%" (healthy stays calm green so a
+// low bottleneck stands out in bold red, with zero redundant micro-bars).
+function quotaSecondaryBlock(tag, g, opts, th) {
+  const v5 = quotaValue(g?.fiveHour, th, { calmHealthy: true });
+  const vW = !opts.dropWeekly ? quotaValue(g?.weekly, th, { calmHealthy: true }) : null;
+  if (v5 && vW) return `${th.muted(tag)} ${v5}${th.muted('/')}${vW}`;
+  if (v5) return `${th.muted(`${tag} 5h`)} ${v5}`;
+  if (vW) return `${th.muted(`${tag} Wk`)} ${vW}`;
+  return null;
 }
 
 // ---------- line assembly ----------
@@ -1026,8 +1036,10 @@ function buildLine(p, cfg, opts, fx) {
   const state = typeof p.agent_state === 'string' ? p.agent_state.trim().toLowerCase() : '';
   const active = state !== '' && state !== 'idle';
 
-  // Attach activity glyph directly to the model badge (no extra separator):
-  // cleaner left edge, saves 3 columns, and highlights confirm/error states.
+  const dropBadges = !!(opts.dropBadges || opts.dropExtras);
+  const dropTokens = !!(opts.dropTokens || opts.dropExtras);
+
+  // Zone 1 — Identity: activity glyph + model name + subtle effort accent
   let lead = '';
   if (fx.tasks?.confirm) {
     lead = `${th.confirm('!')} `;
@@ -1039,26 +1051,25 @@ function buildLine(p, cfg, opts, fx) {
     lead = `${th.spin(frames[Math.abs(tick) % 4])} `;
   }
 
-  const dropBadges = !!(opts.dropBadges || opts.dropExtras);
-  const dropTokens = !!(opts.dropTokens || opts.dropExtras);
-
   const showEff = cfg.showEffort && !dropBadges && fx.effort;
-  const badge = showEff
-    ? `${th.model(`[${fx.modelName}`)}${th.effort(` · ${fx.effort}`)}${th.model(']')}`
-    : th.model(`[${fx.modelName}]`);
-  segs.push(`${lead}${badge}`);
+  const modelSeg = showEff
+    ? `${th.model(fx.modelName)}${th.effort(` · ${fx.effort}`)}`
+    : th.model(fx.modelName);
+  segs.push(`${lead}${modelSeg}`);
 
+  // Zone 2 — Workspace: directory + VCS branch + mode/runtime signals (no bracket soup)
   let wsSeg = th.ws(fx.wsBase);
   if (fx.gi) {
     const branch = sanitize(fx.gi.branch);
     const vcsName = sanitize(fx.gi.vcsType || 'git');
-    wsSeg += ` ${th.vcs(`${vcsName}:(${branch}${fx.gi.dirty ? th.dirty('*') : ''})`)}`;
-    if (fx.gi.diverged) wsSeg += ` ${th.vcs('[⇅]')}`;
+    const vcsPrefix = vcsName && vcsName !== 'git' ? `${vcsName}:` : '';
+    wsSeg += ` ${th.vcs(`${vcsPrefix}${branch}${fx.gi.dirty ? th.dirty('*') : ''}`)}`;
+    if (fx.gi.diverged) wsSeg += ` ${th.vcs('⇅')}`;
   }
   if (cfg.showMode && !dropBadges) {
-    if (fx.mode) wsSeg += ` ${th.mode(`[${fx.mode}]`)}`;
-    if (fx.tasks?.sandbox) wsSeg += ` ${th.sandbox('[sbx]')}`;
-    if (fx.vim) wsSeg += ` ${th.vim(`[${fx.vim}]`)}`;
+    if (fx.mode) wsSeg += ` ${th.mode(fx.mode)}`;
+    if (fx.tasks?.sandbox) wsSeg += ` ${th.sandbox('sbx')}`;
+    if (fx.vim) wsSeg += ` ${th.vim(fx.vim)}`;
     if (fx.art) wsSeg += ` ${th.muted(fx.art)}`;
   }
   if (cfg.showTasks && !dropBadges && fx.tasks) {
@@ -1072,6 +1083,7 @@ function buildLine(p, cfg, opts, fx) {
     segs.push(th.confirm('confirm'));
   }
 
+  // Zone 3 — Context (THE single hero progress bar) + unified telemetry tail
   const guardianAlert =
     cfg.showHealth && fx.health && (fx.health.level === 'critical' || fx.health.level === 'warn');
 
@@ -1080,29 +1092,36 @@ function buildLine(p, cfg, opts, fx) {
   const barFn = isCrit ? th.crit : isWarn ? th.warn : th.ok;
   const pctFn = isCrit ? th.critBold : isWarn ? th.warnBold : th.okBold;
   const cb = bar(fx.pct, cfg.barWidth, cfg.barStyle);
-  let ctxSeg = `${th.muted('Context')} ${barFn(cb.filled)}${th.muted(cb.empty)} ${pctFn(`${fx.pctLabel}%`)}`;
+  let ctxSeg = `${barFn(cb.filled)}${th.muted(cb.empty)} ${pctFn(`${fx.pctLabel}%`)}`;
+
+  const telemetry = [];
   if (cfg.showContextTokens && !dropTokens && fx.tokLabel) {
-    let detail = th.muted(fx.tokLabel);
+    telemetry.push(th.muted(fx.tokLabel));
     if (fx.cachePct !== null && fx.cachePct > 0) {
       const cacheStr = `⚡${fx.cachePct}%`;
-      const cacheStyled = fx.cachePct < 40 ? th.warn(cacheStr) : th.muted(cacheStr);
-      detail += `${th.muted(' · ')}${cacheStyled}`;
+      telemetry.push(fx.cachePct < 40 ? th.warn(cacheStr) : th.muted(cacheStr));
     }
-    ctxSeg += ` ${th.muted('(')}${detail}${th.muted(')')}`;
   }
-  if (!guardianAlert && fx.pct >= cfg.contextCritical && fx.ceilingAligned) {
-    // agy >= 1.5.30 aligns used_percentage with the auto-compaction ceiling
-    // (with raw context headroom still behind it): show a calm inline cue
-    // attached to Context instead of an alarmist manual /compact warning.
-    ctxSeg += fx.pct >= 100 ? ` ${th.cueBold('⟳ compact')}` : ` ${th.cue('⟳ auto')}`;
+  if (cfg.showEta && !opts.dropEta && fx.eta) telemetry.push(th.muted(`~${fx.eta}`));
+  if (cfg.showBurnRate && !opts.dropRate && fx.rate) telemetry.push(th.muted(`${fmtRate(fx.rate)}/s`));
+  if (cfg.showCost && !dropBadges && fx.cost) telemetry.push(th.muted(fx.cost));
+  if (cfg.showHealth && fx.health && fx.health.level === 'ok' && fx.health.steps >= 50 && !dropBadges) {
+    telemetry.push(th.muted(`${fx.health.steps}s`));
+  }
+  if (telemetry.length) {
+    ctxSeg += ` ${telemetry.join(` ${th.muted('·')} `)}`;
+  }
+
+  if (!guardianAlert && fx.pct >= cfg.contextCritical) {
+    if (fx.ceilingAligned) {
+      ctxSeg += fx.pct >= 100 ? ` ${th.cueBold('⟳ compact')}` : ` ${th.cue('⟳ auto')}`;
+    } else {
+      ctxSeg += ` ${th.cueBold('⚠️ /compact')}`;
+    }
   }
   segs.push(ctxSeg);
 
-  if (cfg.showEta && !opts.dropEta && fx.eta) segs.push(th.muted(`ETA ${fx.eta}`));
-  if (cfg.showBurnRate && !opts.dropRate && fx.rate) segs.push(th.muted(`${fmtRate(fx.rate)} tok/s`));
-  if (cfg.showCost && !dropBadges && fx.cost) segs.push(th.muted(fx.cost));
-
-  if (cfg.showHealth && fx.health) {
+  if (guardianAlert) {
     if (fx.health.level === 'critical') {
       const tag =
         fx.health.error400Count > 0
@@ -1111,24 +1130,17 @@ function buildLine(p, cfg, opts, fx) {
             ? `⚠️ ${fx.health.steps}s · /handoff`
             : '⚠️ /handoff';
       segs.push(th.critBold(tag));
-    } else if (fx.health.level === 'warn') {
+    } else {
       const tag =
         fx.health.steps > 0 && !dropBadges
           ? `⚠️ ${fx.health.steps}s · /compact`
           : '⚠️ /compact';
       segs.push(th.cueBold(tag));
-    } else {
-      if (fx.health.steps >= 50 && !dropBadges) {
-        segs.push(th.muted(`${fx.health.steps}s`));
-      }
-      if (fx.pct >= cfg.contextCritical && !fx.ceilingAligned) {
-        segs.push(th.cueBold('⚠️ /compact'));
-      }
     }
-  } else if (fx.pct >= cfg.contextCritical && !fx.ceilingAligned) {
-    segs.push(th.cueBold('⚠️ /compact'));
   }
 
+  // Zone 4 — Quota: clean semantic numbers with tight (countdown) binding;
+  // secondary family is compact "3p 100%/15%" so bottlenecks stand out.
   if (cfg.showQuota) {
     const fams = quotaFamilies(p.quota);
     const fam = selectQuotaFamily(fx.modelName, fams, fx.modelId);
@@ -1143,28 +1155,20 @@ function buildLine(p, cfg, opts, fx) {
       }
       if (primaryBlocks.length) segs.push(primaryBlocks.join(` ${th.muted('·')} `));
 
-      // Other families (e.g. the 3p quota while on a Gemini model) ride along
-      // in their own compact segment with no countdowns, first thing to fold.
       if (cfg.showSecondaryQuota && !opts.dropSecondary) {
         const secondaryBlocks = [];
         for (const [other, og] of fams) {
           if (other === fam) continue;
           const tag = other === 'gemini' ? 'G' : other;
-          const sopts = { ...opts, dropCountdowns: true };
-          const s5 = quotaBlock(og.fiveHour, `${tag}5h`, cfg, sopts, th);
-          if (s5) secondaryBlocks.push(s5);
-          if (!opts.dropWeekly) {
-            const sW = quotaBlock(og.weekly, `${tag}Wk`, cfg, sopts, th);
-            if (sW) secondaryBlocks.push(sW);
-          }
+          const sec = quotaSecondaryBlock(tag, og, opts, th);
+          if (sec) secondaryBlocks.push(sec);
         }
         if (secondaryBlocks.length) segs.push(secondaryBlocks.join(` ${th.muted('·')} `));
       }
     }
   }
 
-  // Cross-session "needs you" counter (from agy 1.6+ payload when present):
-  // stays visible even when badges fold so other waiting sessions stand out.
+  // Exception — Cross-session "needs you" counter (survives badge folding)
   if (cfg.showTasks && fx.tasks?.needsYou) {
     segs.push(th.needsYou(fx.tasks.needsYou));
   }
@@ -1430,7 +1434,7 @@ async function main(recordPath) {
     } catch {
       /* ignore */
     }
-    process.stdout.write(`[${model}] │ ${base}\n`);
+    process.stdout.write(`${model} │ ${base}\n`);
   }
   // Never process.exit() here: it can truncate a buffered stdout pipe.
   // stdin is destroyed and all timers are cleared, so the process exits
@@ -1776,12 +1780,16 @@ function cmdInstall() {
       console.log(`  add to PATH: export PATH="$HOME/.local/bin:$PATH"`);
     }
   }
+  const sample = previewScenarios(Number(process.stdout.columns) || 140)[0];
+  console.log('');
+  console.log(`${dim('Preview:')}`);
+  console.log(`  ${render(sample.payload, sample.overrides)}`);
   console.log('');
   console.log('Next steps:');
   console.log(`  ${dim('·')} Restart agy (or start a new session) to see the statusline`);
-  console.log(`  ${dim('·')} agline preview       preview themes, bars and responsive widths`);
-  console.log(`  ${dim('·')} agline theme         pick a color palette (${THEMES.join(', ')})`);
-  console.log(`  ${dim('·')} agline config        inspect or tweak bars, thresholds, toggles`);
+  console.log(`  ${dim('·')} agline preview       preview all 6 states and themes`);
+  console.log(`  ${dim('·')} agline theme         switch palette (${THEMES.join(', ')})`);
+  console.log(`  ${dim('·')} agline config        tweak barStyle, thresholds, toggles`);
   console.log(`  ${dim('·')} agline doctor        verify the setup anytime`);
   console.log(`  ${dim('·')} agline uninstall     restore previous statusLine`);
   console.log('');
@@ -1860,7 +1868,7 @@ function validateConfig(cfg) {
   }
   const numeric = {
     barWidth: [1, 100],
-    quotaBarWidth: [1, 100],
+    quotaBarWidth: [1, 100], // legacy key tolerated silently for pre-0.5 configs
     contextWarning: [0, 100],
     contextCritical: [0, 100],
     burnWindowMs: [0, 120000],
@@ -1890,8 +1898,8 @@ function validateConfig(cfg) {
   ]) {
     if (cfg[k] !== undefined && typeof cfg[k] !== 'boolean') invalid.push(`${k} (want boolean)`);
   }
-  // showStreak was removed in 0.2.8 — tolerate it in existing configs silently.
-  const known = new Set([...Object.keys(DEFAULTS), 'showStreak']);
+  // showStreak (0.2.8) and quotaBarWidth (0.5.0) are tolerated silently in existing configs.
+  const known = new Set([...Object.keys(DEFAULTS), 'showStreak', 'quotaBarWidth']);
   for (const k of Object.keys(cfg)) {
     if (!known.has(k)) invalid.push(`${k} (unknown key)`);
   }
@@ -2470,6 +2478,7 @@ export {
   selectQuotaFamily,
   quotaFamilies,
   quotaBlock,
+  quotaSecondaryBlock,
   loadConfig,
   validateConfig,
   compareSemver,
@@ -2511,7 +2520,7 @@ if (isMainModule()) {
   const rest = process.argv.slice(3);
   const renderFallback = () => {
     try {
-      process.stdout.write('[Gemini] │ ?\n');
+      process.stdout.write('Gemini │ ?\n');
     } catch {
       /* ignore */
     }

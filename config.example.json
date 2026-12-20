@@ -1,8 +1,7 @@
 {
   "theme": "auto",
-  "barStyle": "blocks",
+  "barStyle": "smooth",
   "barWidth": 10,
-  "quotaBarWidth": 6,
   "maxWidth": null,
   "contextWarning": 70,
   "contextCritical": 85,

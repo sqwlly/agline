@@ -46,6 +46,7 @@ const {
   selectQuotaFamily,
   quotaFamilies,
   quotaBlock,
+  quotaSecondaryBlock,
   compareSemver,
   validateConfig,
   render,
@@ -361,40 +362,39 @@ function fixedPayload(terminalWidth) {
   };
 }
 
-test('golden render at width 150: all segments, new formats', () => {
+test('golden render at width 150: all segments, clean 4-zone v0.5 layout', () => {
   seedState();
   const line = stripAnsi(render(fixedPayload(150)));
   assert.ok(!line.includes('\n'), 'exactly one line');
-  assert.ok(line.includes('[Gemini 4 Argon]'), 'effort suffix stripped from badge');
+  assert.ok(line.startsWith('Gemini 4 Argon │'), `effort suffix stripped, no brackets:\n${line}`);
   assert.ok(!line.includes('(High)'));
   assert.ok(line.includes(' 45%'), 'context percent');
-  assert.ok(line.includes(' 77% · 2h46m'), '5h quota, compact countdown');
-  assert.ok(line.includes('Wk ▰▱▱▱▱▱ 9% · 3d4h'), 'weekly quota, compact countdown');
-  assert.ok(line.includes('ETA 30m'));
-  assert.ok(line.includes('317 tok/s'), 'burn rate from the seeded samples');
+  assert.ok(line.includes('5h 77%(2h46m)'), `5h quota with bound countdown:\n${line}`);
+  assert.ok(line.includes('Wk 9%(3d4h)'), `weekly quota with bound countdown:\n${line}`);
+  assert.ok(line.includes('~30m'), `compact ETA inside context zone:\n${line}`);
+  assert.ok(line.includes('317/s'), `compact burn rate inside context zone:\n${line}`);
   assert.ok(line.includes(' │ '));
 });
 
-test('golden render at width 100: burn rate and ETA dropped first', () => {
-  seedState();
-  const line = stripAnsi(render(fixedPayload(100)));
-  assert.ok(!line.includes('\n'));
-  assert.ok(vlen(render(fixedPayload(100))) <= 98);
-  assert.ok(!line.includes('tok/s'), 'burn rate drops first');
-  assert.ok(!line.includes('ETA'), 'ETA drops second');
-  assert.ok(line.includes('Wk'), 'weekly quota still present');
-  assert.ok(line.includes('2h46m'));
-});
-
-test('golden render at width 70: weekly and countdowns dropped', () => {
+test('golden render at width 70: burn rate and ETA fold before primary quota', () => {
   seedState();
   const line = stripAnsi(render(fixedPayload(70)));
   assert.ok(!line.includes('\n'));
   assert.ok(vlen(render(fixedPayload(70))) <= 68);
-  assert.ok(!line.includes('Wk'), 'weekly quota dropped');
-  assert.ok(!line.includes('2h46m'), 'countdowns dropped');
-  assert.ok(line.includes('Context'), 'context bar always survives');
-  assert.ok(line.includes(' 45%'));
+  assert.ok(!line.includes('/s'), `burn rate drops first:\n${line}`);
+  assert.ok(!line.includes('~30m'), `ETA drops second:\n${line}`);
+  assert.ok(line.includes('Wk 9%'), `weekly quota survives:\n${line}`);
+  assert.ok(line.includes('(2h46m)'), `5h countdown survives:\n${line}`);
+});
+
+test('golden render at width 54: weekly and countdowns dropped, hero context bar survives', () => {
+  seedState();
+  const line = stripAnsi(render(fixedPayload(54)));
+  assert.ok(!line.includes('\n'));
+  assert.ok(vlen(render(fixedPayload(54))) <= 52);
+  assert.ok(!line.includes('Wk'), `weekly quota dropped:\n${line}`);
+  assert.ok(!line.includes('2h46m'), `countdowns dropped:\n${line}`);
+  assert.ok(line.includes('████▌░░░░░ 45%'), `hero smooth context bar always survives:\n${line}`);
 });
 
 test('natural-width percent: single space before %, no padding', () => {
@@ -411,7 +411,7 @@ test('natural-width percent: single space before %, no padding', () => {
   assert.ok(line9.includes(' 9%'), 'single space before 9%');
   assert.ok(!line9.includes('  9%'), 'no padding for single-digit percent');
   assert.ok(line100.includes(' 100%'));
-  assert.equal(line9.indexOf('Context'), line100.indexOf('Context'));
+  assert.equal(line9.indexOf(' │ ', line9.indexOf(' │ ') + 3), line100.indexOf(' │ ', line100.indexOf(' │ ') + 3));
 });
 
 test('render with a non-Gemini model leads with the 3p quota buckets', () => {
@@ -428,10 +428,10 @@ test('render with a non-Gemini model leads with the 3p quota buckets', () => {
       },
     })
   );
-  assert.ok(line.includes('[Claude Sonnet 4.5]'));
-  assert.ok(line.includes('5h ▰▰▰▰▱▱ 61%'), `3p 5h quota leads, not the gemini one:\n${line}`);
-  assert.ok(line.includes('Wk ▱▱▱▱▱▱ 2%'), '3p weekly quota');
-  assert.ok(line.includes('G5h ▰▰▰▰▰▱ 77%'), 'gemini quota rides along as the tagged secondary');
+  assert.ok(line.startsWith('Claude Sonnet 4.5 │'));
+  assert.ok(line.includes('5h 61%(2h46m)'), `3p 5h quota leads, not the gemini one:\n${line}`);
+  assert.ok(line.includes('Wk 2%(3d4h)'), '3p weekly quota');
+  assert.ok(line.includes('G 5h 77%'), `gemini quota rides along as compact secondary:\n${line}`);
 });
 
 test('render falls back to whichever quota family exists', () => {
@@ -446,7 +446,7 @@ test('render falls back to whichever quota family exists', () => {
       },
     })
   );
-  assert.ok(line.includes('5h ▰▰▰▰▰▱ 77%'), `falls back to the gemini family:\n${line}`);
+  assert.ok(line.includes('5h 77%(2h46m)'), `falls back to the gemini family:\n${line}`);
 });
 
 function fixedPayloadBoth(terminalWidth) {
@@ -460,25 +460,23 @@ function fixedPayloadBoth(terminalWidth) {
   return p;
 }
 
-test('secondary quota family rides along in tagged compact form (no countdowns)', () => {
+test('secondary quota family renders as ultra-compact 3p 100%/2% ratio with no countdowns', () => {
   seedState();
-  const line = stripAnsi(render(fixedPayloadBoth(200)));
-  assert.ok(line.includes('3p5h ▰▰▰▰▰▰ 100%'), `tagged 3p 5h block:\n${line}`);
-  assert.ok(line.includes('3pWk ▱▱▱▱▱▱ 2%'), 'tagged 3p weekly block');
-  assert.ok(line.includes('100% · 3pWk'), 'secondary blocks carry no countdowns');
-  assert.ok(line.includes('5h ▰▰▰▰▰▱ 77% · 2h46m'), 'primary family keeps its countdown');
+  const line = stripAnsi(render(fixedPayloadBoth(140)));
+  assert.ok(line.includes('│ 3p 100%/2%'), `compact secondary ratio:\n${line}`);
+  assert.ok(line.includes('5h 77%(2h46m) · Wk 9%(3d4h)'), 'primary family keeps bound countdowns');
 });
 
 test('secondary quota folds before ETA and weekly as the width shrinks', () => {
   seedState();
-  const at140 = stripAnsi(render(fixedPayloadBoth(140)));
-  assert.ok(!at140.includes('3p5h'), 'secondary family dropped at 140');
-  assert.ok(!at140.includes('tok/s'), 'burn rate dropped first');
-  assert.ok(at140.includes('ETA 30m'), 'ETA still present');
-  assert.ok(at140.includes('Wk ▰▱▱▱▱▱ 9%'), 'primary weekly still present');
-  const at100 = stripAnsi(render(fixedPayloadBoth(100)));
-  assert.ok(!at100.includes('ETA'), 'ETA folds after the secondary family');
-  assert.ok(at100.includes('5h ▰▰▰▰▰▱ 77%'));
+  const at80 = stripAnsi(render(fixedPayloadBoth(80)));
+  assert.ok(!at80.includes('3p '), `secondary family dropped at 80:\n${at80}`);
+  assert.ok(!at80.includes('/s'), `burn rate dropped first:\n${at80}`);
+  assert.ok(at80.includes('~30m'), `ETA still present:\n${at80}`);
+  assert.ok(at80.includes('Wk 9%'), `primary weekly still present:\n${at80}`);
+  const at70 = stripAnsi(render(fixedPayloadBoth(70)));
+  assert.ok(!at70.includes('~30m'), `ETA folds after secondary:\n${at70}`);
+  assert.ok(at70.includes('5h 77%(2h46m)'));
 });
 
 test('showSecondaryQuota: false hides the other family even on a wide terminal', () => {
@@ -489,8 +487,8 @@ test('showSecondaryQuota: false hides the other family even on a wide terminal',
   );
   try {
     const line = stripAnsi(render(fixedPayloadBoth(200)));
-    assert.ok(!line.includes('3p5h'), `secondary hidden:\n${line}`);
-    assert.ok(line.includes('5h ▰▰▰▰▰▱ 77%'), 'primary family still shown');
+    assert.ok(!line.includes('3p '), `secondary hidden:\n${line}`);
+    assert.ok(line.includes('5h 77%(2h46m)'), 'primary family still shown');
   } finally {
     fs.rmSync(path.join(tmpHome, '.config', 'agline', 'config.json'), { force: true });
   }
@@ -508,7 +506,7 @@ test('render extracts full token usage (including cache_read_input_tokens / tota
     })
   );
   // Step 2 finishes now: uncached input_tokens + output_tokens is only 2,400 (< 70% of 6,000),
-  // but total_input_tokens / cache_read_input_tokens reflects full context 82,400 (+2,400 in 4s = 600 tok/s).
+  // but total_input_tokens / cache_read_input_tokens reflects full context 82,400 (+2,400 in 4s = 600/s).
   const line = stripAnsi(
     render({
       ...fixedPayload(160),
@@ -527,7 +525,7 @@ test('render extracts full token usage (including cache_read_input_tokens / tota
       },
     })
   );
-  assert.ok(line.includes('600 tok/s'), `expected real-time 600 tok/s in:\n${line}`);
+  assert.ok(line.includes('600/s'), `expected real-time 600/s in:\n${line}`);
   const saved = JSON.parse(fs.readFileSync(path.join(stateDir, 'burn-state.json'), 'utf8'));
   assert.equal(saved.samples.length, 2, 'burn-state did not falsely reset on smaller uncached step delta');
   assert.equal(saved.samples[1].used, 82400);
@@ -548,7 +546,7 @@ test('concurrent sessions with different session_id do not clobber burn-state sa
     })
   );
 
-  // Larger session updates to 183,000 (+3,000 in 5s = 600 tok/s)
+  // Larger session updates to 183,000 (+3,000 in 5s = 600/s)
   const lineLarge = stripAnsi(
     render({
       ...fixedPayload(160),
@@ -560,9 +558,9 @@ test('concurrent sessions with different session_id do not clobber burn-state sa
       },
     })
   );
-  assert.ok(lineLarge.includes('600 tok/s'), `expected 600 tok/s for sess-large:\n${lineLarge}`);
+  assert.ok(lineLarge.includes('600/s'), `expected 600/s for sess-large:\n${lineLarge}`);
 
-  // Smaller session updates to 62,000 (+2,000 in 4s = 500 tok/s) without triggering <70% reset against 183,000
+  // Smaller session updates to 62,000 (+2,000 in 4s = 500/s) without triggering <70% reset against 183,000
   const lineSmall = stripAnsi(
     render({
       ...fixedPayload(160),
@@ -574,17 +572,17 @@ test('concurrent sessions with different session_id do not clobber burn-state sa
       },
     })
   );
-  assert.ok(lineSmall.includes('500 tok/s'), `expected 500 tok/s for sess-small:\n${lineSmall}`);
+  assert.ok(lineSmall.includes('500/s'), `expected 500/s for sess-small:\n${lineSmall}`);
 });
 
 test('high-thinking output throughput (total_output_tokens) + live working decay + effort/tokens/cache/mode/art badges + active folding', () => {
-  // 1) Separate ETA (context growth) from tok/s (total_output_tokens throughput) + live working refresh
+  // 1) Separate ETA (context growth) from /s (total_output_tokens throughput) + live working refresh
   const limit = 1000000;
   let r = computeEtaFromSamples([], 70000, limit, 0, 'working', 130000);
-  // 10s later: context grew by +2,000 (72,000), but thinking/output grew by +10,000 (140,000) -> 1000 tok/s
+  // 10s later: context grew by +2,000 (72,000), but thinking/output grew by +10,000 (140,000) -> 1000/s
   r = computeEtaFromSamples(r.samples, 72000, limit, 10000, 'working', 140000);
   assert.equal(fmtRate(r.rate), '1.0k', 'rate reflects 10k output/thinking burst in 10s');
-  // 10s later while still working on next step (tokens unchanged): rate dynamically decays to 10k / 20s = 500 tok/s
+  // 10s later while still working on next step (tokens unchanged): rate dynamically decays to 10k / 20s = 500/s
   r = computeEtaFromSamples(r.samples, 72000, limit, 20000, 'working', 140000);
   assert.equal(fmtRate(r.rate), '500', 'live rate refreshes dynamically while agent_state is working');
 
@@ -601,7 +599,7 @@ test('high-thinking output throughput (total_output_tokens) + live working decay
     art: 'art:7',
   });
 
-  // 3) Full 1.4.9 render with effort, token count, cache hit %, mode, artifact count
+  // 3) Full render with effort, token count, cache hit %, mode, artifact count
   const stateDir = path.join(tmpHome, '.config', 'agline');
   const now = Date.now();
   fs.writeFileSync(
@@ -615,7 +613,7 @@ test('high-thinking output throughput (total_output_tokens) + live working decay
   );
   const full149 = stripAnsi(
     render({
-      ...fixedPayloadBoth(220),
+      ...fixedPayloadBoth(160),
       session_id: 'sess-149',
       agent_state: 'working',
       model: { id: 'Gemini 4 Argon (High)', display_name: 'Gemini 4 Argon (High)', effort: 'high' },
@@ -635,17 +633,17 @@ test('high-thinking output throughput (total_output_tokens) + live working decay
       },
     })
   );
-  assert.ok(full149.includes('[Gemini 4 Argon · H]'), `effort badge:\n${full149}`);
-  assert.ok(full149.includes('[auto-edit]'), `mode badge:\n${full149}`);
+  assert.ok(full149.includes('Gemini 4 Argon · H │'), `effort inline:\n${full149}`);
+  assert.ok(full149.includes('auto-edit'), `mode inline:\n${full149}`);
   assert.ok(full149.includes('art:5'), `artifact count:\n${full149}`);
-  assert.ok(full149.includes('(83k · ⚡97%)'), `context tokens + cache hit %:\n${full149}`);
-  assert.ok(full149.includes('1.0k tok/s'), `output throughput 5000 tok / 5s = 1.0k tok/s:\n${full149}`);
+  assert.ok(full149.includes('83k · ⚡97%'), `context tokens + cache hit %:\n${full149}`);
+  assert.ok(full149.includes('1.0k/s'), `output throughput 5000 tok / 5s = 1.0k/s:\n${full149}`);
 
-  // 4) Active folding priority: when agent_state === 'working' at medium width (135),
-  //    secondary quota (3p5h) folds BEFORE live tok/s burn rate!
-  const active135 = stripAnsi(
+  // 4) Active folding priority: when agent_state === 'working' at tight width (96),
+  //    secondary quota (3p) folds BEFORE live /s burn rate!
+  const active96 = stripAnsi(
     render({
-      ...fixedPayloadBoth(135),
+      ...fixedPayloadBoth(96),
       session_id: 'sess-149',
       agent_state: 'working',
       context_window: {
@@ -656,8 +654,8 @@ test('high-thinking output throughput (total_output_tokens) + live working decay
       },
     })
   );
-  assert.ok(active135.includes('tok/s'), `active working state keeps tok/s at width 135:\n${active135}`);
-  assert.ok(!active135.includes('3p5h'), `secondary quota folded first while working:\n${active135}`);
+  assert.ok(active96.includes('/s'), `active working state keeps /s at width 96:\n${active96}`);
+  assert.ok(!active96.includes('3p '), `secondary quota folded first while working:\n${active96}`);
 });
 
 test('gitInfo discovers .git from a repository subdirectory and via projectDir fallback', () => {
@@ -914,7 +912,7 @@ test('--record appends the raw payload to a file and still renders', () => {
     env: { ...process.env, ...homeEnv(home), NO_COLOR: '1' },
   });
   assert.equal(r.status, 0, r.stderr);
-  assert.ok(r.stdout.includes('[Claude Sonnet 4.5]'), 'renders the statusline');
+  assert.ok(r.stdout.includes('Claude Sonnet 4.5'), 'renders the statusline');
   assert.equal(fs.readFileSync(log, 'utf8').trim(), payload, 'raw payload captured verbatim');
 });
 
@@ -1093,8 +1091,8 @@ test('agy-guardian health badge: ok / warn / critical / 400 / stale / toggle', (
   // stale entry (>24h) ignored
   assert.equal(readGuardianHealth('sess-stale'), null);
 
-  // narrow width drops steps (dropExtras) while keeping the critical /handoff badge
-  const narrowCrit = stripAnsi(render(base('sess-crit', 40, 82)));
+  // narrow width drops steps (dropBadges) while keeping the critical /handoff badge
+  const narrowCrit = stripAnsi(render(base('sess-crit', 40, 70)));
   assert.ok(narrowCrit.includes('⚠️ /handoff'), `narrow critical keeps /handoff: ${narrowCrit}`);
   assert.ok(!narrowCrit.includes('520s'), `narrow critical drops 520s: ${narrowCrit}`);
 
@@ -1154,11 +1152,11 @@ test('agy 1.6.x ceiling-aligned context: used/ceiling label, accurate ETA, calm 
       },
     })
   );
-  assert.ok(line92.includes('[Gemini Neon · XH]'), `XHigh deduplicated:\n${line92}`);
+  assert.ok(line92.includes('Gemini Neon · XH │'), `XHigh deduplicated:\n${line92}`);
   assert.ok(!line92.includes('(XHigh)'), `no duplicate (XHigh):\n${line92}`);
-  assert.ok(line92.includes('92% (471k/512k · ⚡98%) ⟳ auto'), `ceiling-aligned context + calm cue:\n${line92}`);
+  assert.ok(line92.includes('92% 471k/512k · ⚡98% · ~2m'), `ceiling-aligned context + accurate ETA:\n${line92}`);
+  assert.ok(line92.includes('⟳ auto'), `calm auto-compact cue:\n${line92}`);
   assert.ok(!line92.includes('⚠️ /compact'), `no alarmist manual warning:\n${line92}`);
-  assert.ok(line92.includes('ETA 2m'), `ETA computed to 512k ceiling (~2m), not 1M:\n${line92}`);
 
   const line102 = stripAnsi(
     render({
@@ -1175,8 +1173,9 @@ test('agy 1.6.x ceiling-aligned context: used/ceiling label, accurate ETA, calm 
       },
     })
   );
-  assert.ok(line102.includes('102% (522k/512k) ⟳ compact'), `past-ceiling imminent compact cue:\n${line102}`);
-  assert.ok(!line102.includes('ETA'), `no bogus ETA once past auto-compaction ceiling:\n${line102}`);
+  assert.ok(line102.includes('102% 522k/512k'), `past-ceiling ratio:\n${line102}`);
+  assert.ok(line102.includes('⟳ compact'), `past-ceiling imminent compact cue:\n${line102}`);
+  assert.ok(!line102.includes('~'), `no bogus ETA once past auto-compaction ceiling:\n${line102}`);
 });
 
 test('Orchestrator and Gemini family names select gemini quota; disabled buckets skipped; remaining_amount supported', () => {
@@ -1200,9 +1199,13 @@ test('Orchestrator and Gemini family names select gemini quota; disabled buckets
   assert.equal(selectQuotaFamily('Gemini Neon', withDisabled), '3p');
   assert.equal(quotaBlock({ remaining_fraction: 0.5, disabled: true }, '5h', DEFAULTS, {}), null);
 
-  // Count-based remaining_amount fallback
+  // Count-based remaining_amount fallback with bound countdown
   const amtBlk = stripAnsi(quotaBlock({ remaining_amount: 12500, reset_in_seconds: 3600 }, '5h', DEFAULTS, {}));
-  assert.equal(amtBlk, '5h 13k · 1h');
+  assert.equal(amtBlk, '5h 13k(1h)');
+
+  // Secondary compact ratio helper
+  const sec = stripAnsi(quotaSecondaryBlock('3p', fams.get('3p'), {}, resolveTheme('auto')));
+  assert.equal(sec, '3p 100%/15%');
 });
 
 test('agy 1.5.x–1.6.1 runtime signals: subagents, tasks, queue, sandbox, confirm, error, vim, vcs fallback, cost', () => {
@@ -1235,22 +1238,22 @@ test('agy 1.5.x–1.6.1 runtime signals: subagents, tasks, queue, sandbox, confi
       vcs: { type: 'jj', branch: 'feat-x', dirty: true },
     })
   );
-  assert.ok(line.startsWith('! [Gemini 4 Argon]'), `confirm lead glyph:\n${line}`);
-  assert.ok(line.includes('jj:(feat-x*)'), `non-git VCS fallback:\n${line}`);
-  assert.ok(line.includes('[sbx]'), `sandbox badge:\n${line}`);
-  assert.ok(line.includes('[NOR]'), `vim badge:\n${line}`);
+  assert.ok(line.startsWith('! Gemini 4 Argon │'), `confirm lead glyph:\n${line}`);
+  assert.ok(line.includes('jj:feat-x*'), `non-git VCS fallback:\n${line}`);
+  assert.ok(line.includes(' sbx '), `sandbox token:\n${line}`);
+  assert.ok(line.includes(' NOR '), `vim token:\n${line}`);
   assert.ok(line.includes('sub:1 bg:2 q:1'), `task counters:\n${line}`);
   assert.ok(line.includes('│ confirm │'), `confirm segment:\n${line}`);
 
   const errLine = stripAnsi(render({ ...fixedPayload(140), agent_state: 'error' }));
-  assert.ok(errLine.startsWith('✕ [Gemini 4 Argon]'), `error lead glyph:\n${errLine}`);
+  assert.ok(errLine.startsWith('✕ Gemini 4 Argon │'), `error lead glyph:\n${errLine}`);
 });
 
-test('two-step folding keeps context tokens on medium-width terminals (140-160 cols)', () => {
-  const line145 = stripAnsi(
+test('full v0.5.0 line fits cleanly in 140 cols without losing context tokens or secondary quota', () => {
+  const line140 = stripAnsi(
     render({
-      ...fixedPayloadBoth(145),
-      session_id: 'sess-fold-145',
+      ...fixedPayloadBoth(140),
+      session_id: 'sess-fold-140',
       agent_state: 'working',
       model: { id: 'Gemini Neon (XHigh)', display_name: 'Gemini Neon (XHigh)', effort: 'xhigh' },
       cycle_mode: 'accept-edits',
@@ -1263,8 +1266,9 @@ test('two-step folding keeps context tokens on medium-width terminals (140-160 c
       },
     })
   );
-  assert.ok(!line145.includes('3p5h'), `secondary quota folded first:\n${line145}`);
-  assert.ok(line145.includes('(247k/512k · ⚡94%)'), `context tokens/ceiling survive at width 145:\n${line145}`);
+  assert.ok(line140.includes('247k/512k · ⚡94%'), `context tokens/ceiling fit at 140:\n${line140}`);
+  assert.ok(line140.includes('3p 100%/2%'), `compact secondary quota also fits at 140:\n${line140}`);
+  assert.ok(vlen(line140) <= 138, `within 140-col budget (${vlen(line140)}):\n${line140}`);
 });
 
 // ---------- v0.4.0: per-session files, CJK width, bar styles, themes, vcs.dirty, CLI ----------
@@ -1341,13 +1345,13 @@ test('per-session burn files isolate concurrent sessions without touching shared
       context_window: { total_input_tokens: 204000, context_window_size: 1000000, used_percentage: 20.4 },
     })
   );
-  assert.ok(outA.includes('500 tok/s'), `session A isolated:\n${outA}`);
-  assert.ok(outB.includes('1.0k tok/s'), `session B isolated:\n${outB}`);
+  assert.ok(outA.includes('500/s'), `session A isolated:\n${outA}`);
+  assert.ok(outB.includes('1.0k/s'), `session B isolated:\n${outB}`);
   assert.equal(JSON.parse(fs.readFileSync(fileA, 'utf8')).samples.at(-1).used, 52000);
   assert.equal(JSON.parse(fs.readFileSync(fileB, 'utf8')).samples.at(-1).used, 204000);
 });
 
-test('payload vcs.dirty overrides .git mtime heuristic while preserving diverged [⇅]', () => {
+test('payload vcs.dirty overrides .git mtime heuristic while preserving diverged ⇅', () => {
   const repoRoot = fs.mkdtempSync(path.join(tmpHome, 'git-vcs-dirty-'));
   const gitDir = path.join(repoRoot, '.git');
   fs.mkdirSync(path.join(gitDir, 'refs', 'heads'), { recursive: true });
@@ -1366,8 +1370,8 @@ test('payload vcs.dirty overrides .git mtime heuristic while preserving diverged
       vcs: { type: 'git', branch: 'main', dirty: false },
     })
   );
-  assert.ok(cleanLine.includes('git:(main) [⇅]'), `clean + diverged preserved:\n${cleanLine}`);
-  assert.ok(!cleanLine.includes('git:(main*)'), `payload dirty=false wins:\n${cleanLine}`);
+  assert.ok(cleanLine.includes(' main ⇅ │'), `clean + diverged preserved:\n${cleanLine}`);
+  assert.ok(!cleanLine.includes('main*'), `payload dirty=false wins:\n${cleanLine}`);
 
   // Force dirty=true via payload.vcs
   const dirtyLine = stripAnsi(
@@ -1378,7 +1382,7 @@ test('payload vcs.dirty overrides .git mtime heuristic while preserving diverged
       vcs: { type: 'git', branch: 'main', dirty: true },
     })
   );
-  assert.ok(dirtyLine.includes('git:(main*) [⇅]'), `dirty=true + diverged:\n${dirtyLine}`);
+  assert.ok(dirtyLine.includes(' main* ⇅ │'), `dirty=true + diverged:\n${dirtyLine}`);
 });
 
 test('needs_you_count renders high-priority ●N badge and custom AGLINE_HEALTH_FILE works', () => {
@@ -1408,25 +1412,31 @@ test('needs_you_count renders high-priority ●N badge and custom AGLINE_HEALTH_
   }
 });
 
-test('compareSemver and validateConfig handle theme and barStyle', () => {
-  assert.equal(compareSemver('0.4.0', '0.3.0'), 1);
-  assert.equal(compareSemver('0.4.0', '0.4.0'), 0);
-  assert.equal(compareSemver('0.3.9', '0.4.0'), -1);
+test('compareSemver and validateConfig handle theme, barStyle, and legacy quotaBarWidth', () => {
+  assert.equal(compareSemver('0.5.0', '0.4.0'), 1);
+  assert.equal(compareSemver('0.5.0', '0.5.0'), 0);
+  assert.equal(compareSemver('0.4.9', '0.5.0'), -1);
   assert.equal(compareSemver('v1.0.0', '0.9.9'), 1);
-  assert.deepEqual(validateConfig({ theme: 'tokyo', barStyle: 'smooth' }), []);
+  assert.deepEqual(validateConfig({ theme: 'tokyo', barStyle: 'smooth', quotaBarWidth: 6 }), []);
   assert.equal(validateConfig({ theme: 'neon-bogus' }).length, 1);
   assert.equal(validateConfig({ barStyle: 'invalid' }).length, 1);
 });
 
-test('CLI subcommands: preview, theme, and config work end-to-end in isolated HOME', () => {
+test('CLI subcommands: preview, theme, config, and install live preview work end-to-end in isolated HOME', () => {
   const home = cliHome();
 
-  const p = runCli(home, ['preview', '--bar', 'smooth', '--width', '165']);
+  const ins = runCli(home, ['install']);
+  assert.equal(ins.status, 0, ins.stderr);
+  assert.ok(ins.stdout.includes('Preview:'), 'install shows immediate live preview');
+  assert.ok(ins.stdout.includes('247k/512k'), 'install preview renders v0.5 statusline');
+
+  const p = runCli(home, ['preview', '--width', '140']);
   assert.equal(p.status, 0, p.stderr);
-  assert.ok(p.stdout.includes('agline 0.4.0 preview'), p.stdout);
+  assert.ok(p.stdout.includes('agline 0.5.0 preview'), p.stdout);
   assert.ok(p.stdout.includes('247k/512k'), p.stdout);
   assert.ok(p.stdout.includes('⟳ auto'), p.stdout);
   assert.ok(p.stdout.includes('●2'), p.stdout);
+  assert.ok(p.stdout.includes('3p 100%/15%'), p.stdout);
 
   const pt = runCli(home, ['preview', '--all-themes', '--width', '140']);
   assert.equal(pt.status, 0, pt.stderr);
@@ -1436,9 +1446,9 @@ test('CLI subcommands: preview, theme, and config work end-to-end in isolated HO
   assert.equal(th.status, 0, th.stderr);
   assert.ok(th.stdout.includes("theme set to 'tokyo'"));
 
-  const cfgSet = runCli(home, ['config', 'barStyle', 'smooth']);
+  const cfgSet = runCli(home, ['config', 'barStyle', 'blocks']);
   assert.equal(cfgSet.status, 0, cfgSet.stderr);
-  assert.equal(runCli(home, ['config', 'barStyle']).stdout.trim(), '"smooth"');
+  assert.equal(runCli(home, ['config', 'barStyle']).stdout.trim(), '"blocks"');
   assert.equal(runCli(home, ['config', 'theme']).stdout.trim(), '"tokyo"');
 
   const cfgShow = runCli(home, ['config']);
@@ -1448,5 +1458,5 @@ test('CLI subcommands: preview, theme, and config work end-to-end in isolated HO
   const cfgReset = runCli(home, ['config', 'reset']);
   assert.equal(cfgReset.status, 0, cfgReset.stderr);
   assert.equal(runCli(home, ['config', 'theme']).stdout.trim(), '"auto"');
-  assert.equal(runCli(home, ['config', 'barStyle']).stdout.trim(), '"blocks"');
+  assert.equal(runCli(home, ['config', 'barStyle']).stdout.trim(), '"smooth"');
 });

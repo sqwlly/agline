@@ -3,6 +3,21 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-21
+
+### Changed
+
+- **Opinionated 4-zone HUD redesign (~135 cols total, down from ~185)**:
+  - **Single hero progress bar**: only Context carries a progress bar (now defaulting to 8-step `barStyle: "smooth"` `████▉░░░░░` out of the box), eliminating 4 competing quota micro-bars so visual hierarchy is immediate.
+  - **Zero-ambiguity quota typography**: primary quota binds reset countdowns tightly in parentheses (`5h 89%(3h48m) · Wk 87%(6d6h)`), and secondary quota compacts to `3p 100%/15%` (calm green when healthy, bold red on low bottlenecks — saving 22 columns).
+  - **Unified Context telemetry**: `247k/512k · ⚡94% · ~18m · 1.2k/s` live together inside the Context zone instead of being fragmented across 3 separate `│` dividers.
+  - **No bracket soup**: removed redundant `[...]`, `git:(...)`, and `Context` wrapper text in favor of typography and color (`◐ Gemini Neon · XH │ veyra main* auto-edit`).
+  - Legacy `quotaBarWidth` keys in existing `config.json` files continue to be silently accepted by `agline doctor`.
+
+### Added
+
+- **Instant onboarding preview**: `agline install` now prints a live 1-line rendered preview of your statusline right in the install summary.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added
