@@ -3,6 +3,12 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3] - 2026-12-21
+
+### Fixed
+
+- **Removed noisy/ambiguous `Ns` health step counter on healthy sessions**: when external health (`health.json`) reports `level: "ok"`, `agline` no longer prints cumulative step counts (`2766s`, easily misread as seconds next to `~18m`). On `warn` / `critical` alerts, steps now spell out `steps` unambiguously (`⚠️ 320 steps · /compact`, `⚠️ 520 steps · /handoff`).
+
 ## [0.5.2] - 2026-12-21
 
 ### Added

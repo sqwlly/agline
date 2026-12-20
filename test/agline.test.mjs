@@ -1124,19 +1124,20 @@ test('agy-guardian health badge: ok / warn / critical / 400 / stale / toggle', (
   });
 
   const shortOut = stripAnsi(render(base('sess-short')));
-  assert.ok(!shortOut.includes('20s'), 'short ok session stays clean');
+  assert.ok(!shortOut.includes('20'), 'short ok session stays clean');
 
+  // Healthy sessions (level === 'ok') stay quiet even at high step counts (no ambiguous "140s")
   const midOut = stripAnsi(render(base('sess-mid')));
-  assert.ok(midOut.includes('140s'), `expected 140s in ${midOut}`);
+  assert.ok(!midOut.includes('140s') && !midOut.includes('140 steps'), `healthy ok session stays quiet: ${midOut}`);
 
-  // warn supersedes duplicate contextCritical /compact badge
+  // warn supersedes duplicate contextCritical /compact badge and uses clear "steps" label
   const warnOut = stripAnsi(render(base('sess-warn', 90)));
-  assert.ok(warnOut.includes('⚠️ 320s · /compact'), `expected warn badge in ${warnOut}`);
+  assert.ok(warnOut.includes('⚠️ 320 steps · /compact'), `expected warn badge in ${warnOut}`);
   assert.equal((warnOut.match(/\/compact/g) || []).length, 1, 'no duplicate /compact');
 
   // critical shows /handoff instead of /compact even at high context %
   const critOut = stripAnsi(render(base('sess-crit', 92)));
-  assert.ok(critOut.includes('⚠️ 520s · /handoff'), `expected critical handoff in ${critOut}`);
+  assert.ok(critOut.includes('⚠️ 520 steps · /handoff'), `expected critical handoff in ${critOut}`);
   assert.ok(!critOut.includes('/compact'), 'critical should not suggest /compact');
 
   // 400 error shows 400 · /new
@@ -1149,7 +1150,7 @@ test('agy-guardian health badge: ok / warn / critical / 400 / stale / toggle', (
   // narrow width drops steps (dropBadges) while keeping the critical /handoff badge
   const narrowCrit = stripAnsi(render(base('sess-crit', 40, 70)));
   assert.ok(narrowCrit.includes('⚠️ /handoff'), `narrow critical keeps /handoff: ${narrowCrit}`);
-  assert.ok(!narrowCrit.includes('520s'), `narrow critical drops 520s: ${narrowCrit}`);
+  assert.ok(!narrowCrit.includes('520 steps'), `narrow critical drops 520 steps: ${narrowCrit}`);
 
   // clean up so later tests see a pristine home
   fs.rmSync(path.dirname(guardianHealthFile), { recursive: true, force: true });
@@ -1489,7 +1490,7 @@ test('needs_you_count renders high-priority ●N badge and custom AGLINE_HEALTH_
       })
     );
     assert.ok(out.includes('●3'), `needs_you badge present:\n${out}`);
-    assert.ok(out.includes('⚠️ 250s · /compact'), `custom health file read:\n${out}`);
+    assert.ok(out.includes('⚠️ 250 steps · /compact'), `custom health file read:\n${out}`);
   } finally {
     if (prevEnv === undefined) delete process.env.AGLINE_HEALTH_FILE;
     else process.env.AGLINE_HEALTH_FILE = prevEnv;
@@ -1517,7 +1518,7 @@ test('CLI subcommands: preview, theme, config, and install live preview work end
 
   const p = runCli(home, ['preview', '--width', '140']);
   assert.equal(p.status, 0, p.stderr);
-  assert.ok(p.stdout.includes('agline 0.5.2 preview'), p.stdout);
+  assert.ok(p.stdout.includes('agline 0.5.3 preview'), p.stdout);
   assert.ok(p.stdout.includes('━━━━━─────'), p.stdout);
   assert.ok(p.stdout.includes('247k/512k'), p.stdout);
   assert.ok(p.stdout.includes('auto-compact'), p.stdout);

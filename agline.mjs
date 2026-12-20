@@ -10,7 +10,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.5.2';
+const VERSION = '0.5.3';
 
 const HOME = os.homedir();
 const CONFIG_DIR = path.join(HOME, '.config', 'agline');
@@ -1155,9 +1155,6 @@ function buildLine(p, cfg, opts, fx) {
   if (cfg.showEta && !opts.dropEta && fx.eta) telemetry.push(th.muted(`~${fx.eta}`));
   if (cfg.showBurnRate && !opts.dropRate && fx.rate) telemetry.push(th.muted(`${fmtRate(fx.rate)} tok/s`));
   if (cfg.showCost && !dropBadges && fx.cost) telemetry.push(th.muted(fx.cost));
-  if (cfg.showHealth && fx.health && fx.health.level === 'ok' && fx.health.steps >= 50 && !dropBadges) {
-    telemetry.push(th.muted(`${fx.health.steps}s`));
-  }
   if (telemetry.length) {
     ctxSeg += ` ${telemetry.join(` ${th.muted('·')} `)}`;
   }
@@ -1178,13 +1175,13 @@ function buildLine(p, cfg, opts, fx) {
         fx.health.error400Count > 0
           ? '⚠️ 400 · /new'
           : fx.health.steps > 0 && !dropBadges
-            ? `⚠️ ${fx.health.steps}s · /handoff`
+            ? `⚠️ ${fx.health.steps} steps · /handoff`
             : '⚠️ /handoff';
       segs.push(th.critBold(tag));
     } else {
       const tag =
         fx.health.steps > 0 && !dropBadges
-          ? `⚠️ ${fx.health.steps}s · /compact`
+          ? `⚠️ ${fx.health.steps} steps · /compact`
           : '⚠️ /compact';
       segs.push(th.cueBold(tag));
     }
