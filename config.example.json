@@ -1,4 +1,6 @@
 {
+  "theme": "auto",
+  "barStyle": "blocks",
   "barWidth": 10,
   "quotaBarWidth": 6,
   "maxWidth": null,

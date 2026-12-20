@@ -3,6 +3,30 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-20
+
+### Added
+
+- **Interactive CLI commands**:
+  - `agline preview [--theme <name>] [--bar <style>] [--width <n>] [--all-themes]` — render 6 realistic `agy 1.6.x` statusline scenarios in-memory without touching session state.
+  - `agline theme [name]` — preview and switch between 5 curated palettes: `auto` (adaptive light + dark ANSI default), `dark`, `light`, `tokyo` (Tokyo Night truecolor with automatic ANSI fallback), and `mono`.
+  - `agline config [key [value] | reset]` — inspect effective settings, tweak keys atomically (`agline config barStyle smooth`), or reset to defaults.
+  - `agline update` & `agline doctor --check-update` — check the npm registry for newer releases (with `doctor` staying 100% offline by default).
+- **Progress bar styles (`barStyle`)**: choose `blocks` (`▰▱`, default), `smooth` (8-level sub-character Unicode precision `▏▎▍▌▋▊▉█` / `░`), or `dots` (`●○`).
+- **Cross-session `needs_you` badge (`●N`)**: highlights waiting conversations when `needs_you_count` / `needs_you` is present in the payload.
+- **External health file decoupling**: checks `AGLINE_HEALTH_FILE`, then `~/.config/agline/health.json`, then legacy `~/.config/agy-guardian/health.json`.
+- **Release automation & hygiene**: added `.gitignore`, `.github/workflows/release.yml`, and refreshed `docs/demo.cast` / `docs/demo.svg` with genuine `v0.4.0` frames.
+
+### Changed
+
+- **Lock-free per-session burn state**: per-session samples now persist under `~/.config/agline/sessions/<session_id>.json` (with seamless one-time read migration from legacy `burn-state.json` and 7-day lazy pruning), eliminating concurrent read-modify-write races across multiple `agy` windows.
+- **Light & dark terminal legibility**: default `theme: "auto"` uses bold default foreground (`\x1b[1m`) for the workspace name instead of hardcoded bright white (`97`), staying crisp on light themes and `agy`'s `adaptive` mode.
+- **Accurate `vcs.dirty` precedence**: prefers `payload.vcs.dirty` over the `.git/index` mtime heuristic when provided by `agy`, while keeping `.git` diverged `[⇅]` detection.
+
+### Fixed
+
+- **CJK / fullwidth / combining character width**: `vlen()` and `truncateAnsi()` now accurately measure East Asian Wide characters (Chinese/Japanese/Korean workspace & branch names), fullwidth forms, BMP emoji, and zero-width combining marks so the statusline never wraps.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added

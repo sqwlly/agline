@@ -1,0 +1,4 @@
+.spec-workflow/
+node_modules/
+*.tmp
+.DS_Store

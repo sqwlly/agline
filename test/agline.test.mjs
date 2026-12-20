@@ -19,6 +19,11 @@ if (process.platform === 'win32') {
 delete process.env.NO_COLOR;
 
 const {
+  THEMES,
+  BAR_STYLES,
+  resolveTheme,
+  supportsTruecolor,
+  isWideCodePoint,
   sanitize,
   stripEffort,
   fmtEffort,
@@ -36,10 +41,13 @@ const {
   fmtEta,
   fmtCountdown,
   computeEtaFromSamples,
+  sessionBurnPath,
   fmtRate,
   selectQuotaFamily,
   quotaFamilies,
   quotaBlock,
+  compareSemver,
+  validateConfig,
   render,
   DEFAULTS,
   WIN_CMD_MARKER,
@@ -1203,10 +1211,11 @@ test('agy 1.5.x–1.6.1 runtime signals: subagents, tasks, queue, sandbox, confi
       subagents: [{ status: 'running' }, { status: 'completed' }, { status: 'running' }],
       task_count: 3,
       pending_input_count: 2,
+      needs_you_count: 2,
       sandbox: { enabled: true },
       tool_confirmation_pending: true,
     }),
-    { sub: 'sub:2', bg: 'bg:3', queued: 'q:2', sandbox: true, confirm: true }
+    { sub: 'sub:2', bg: 'bg:3', queued: 'q:2', needsYou: '●2', sandbox: true, confirm: true }
   );
   assert.equal(fmtVim({ vim: { mode: 'VISUAL LINE' } }), 'V-L');
   assert.equal(fmtCost({ total_usd: 0.4213 }), '$0.42');
@@ -1256,4 +1265,188 @@ test('two-step folding keeps context tokens on medium-width terminals (140-160 c
   );
   assert.ok(!line145.includes('3p5h'), `secondary quota folded first:\n${line145}`);
   assert.ok(line145.includes('(247k/512k · ⚡94%)'), `context tokens/ceiling survive at width 145:\n${line145}`);
+});
+
+// ---------- v0.4.0: per-session files, CJK width, bar styles, themes, vcs.dirty, CLI ----------
+test('vlen and truncateAnsi accurately measure CJK, fullwidth, and combining characters', () => {
+  assert.equal(isWideCodePoint('量'.codePointAt(0)), true);
+  assert.equal(vlen('量化策略'), 8);
+  assert.equal(vlen('a量b'), 4);
+  assert.equal(vlen('e\u0301'), 1); // combining acute accent is zero-width
+  assert.equal(vlen('ＡＢ'), 4); // fullwidth Latin
+  const cut = stripAnsi(truncateAnsi('量化策略测试', 7));
+  assert.equal(cut, '量化策…');
+  assert.equal(vlen(cut), 7);
+});
+
+test('bar styles (blocks, smooth, dots) maintain exact cell width across 0..100%', () => {
+  for (const style of BAR_STYLES) {
+    for (const pct of [0, 1, 7, 13, 42, 48, 89, 99, 100, 137]) {
+      const b = bar(pct, 10, style);
+      assert.equal(vlen(b.filled) + vlen(b.empty), 10, `style=${style} pct=${pct}`);
+    }
+  }
+  assert.equal(bar(48, 10, 'smooth').filled, '████▊');
+  assert.equal(bar(48, 10, 'smooth').empty, '░░░░░');
+  assert.equal(bar(100, 10, 'smooth').filled, '██████████');
+  assert.equal(bar(0, 10, 'smooth').empty, '░░░░░░░░░░');
+  assert.equal(bar(50, 6, 'dots').filled, '●●●');
+  assert.equal(bar(50, 6, 'dots').empty, '○○○');
+});
+
+test('theme engine: auto/light avoid 97 bright-white; tokyo uses truecolor when supported and falls back otherwise', () => {
+  for (const t of THEMES) {
+    const th = resolveTheme(t, { forceTruecolor: t === 'tokyo' });
+    assert.equal(th.name, t);
+  }
+  const autoTh = resolveTheme('auto');
+  assert.equal(autoTh.ws('repo'), '\x1b[1mrepo\x1b[0m', 'auto uses bold default fg (legible on light & dark)');
+  const lightTh = resolveTheme('light');
+  assert.equal(lightTh.ws('repo'), '\x1b[1mrepo\x1b[0m');
+  assert.ok(lightTh.model('M').includes('1;34m'));
+  const tokyoRgb = resolveTheme('tokyo', { env: { COLORTERM: 'truecolor' } });
+  assert.ok(tokyoRgb.model('M').includes('38;2;125;207;255m'));
+  const tokyoFallback = resolveTheme('tokyo', { env: {} });
+  assert.ok(tokyoFallback.model('M').includes('1;96m'), 'falls back cleanly to ANSI when COLORTERM absent');
+  const monoTh = resolveTheme('mono');
+  assert.equal(monoTh.ok('ok'), 'ok');
+  assert.equal(supportsTruecolor({ COLORTERM: 'truecolor' }), true);
+  assert.equal(supportsTruecolor({ TERM_PROGRAM: 'ghostty' }), true);
+  assert.equal(supportsTruecolor({}), false);
+});
+
+test('per-session burn files isolate concurrent sessions without touching shared burn-state.json', () => {
+  const sidA = 'iso-session-a';
+  const sidB = 'iso-session-b';
+  const fileA = sessionBurnPath(sidA);
+  const fileB = sessionBurnPath(sidB);
+  fs.rmSync(fileA, { force: true });
+  fs.rmSync(fileB, { force: true });
+  const now = Date.now();
+  fs.mkdirSync(path.dirname(fileA), { recursive: true });
+  fs.writeFileSync(fileA, JSON.stringify({ samples: [{ t: now - 4000, used: 50000 }] }));
+  fs.writeFileSync(fileB, JSON.stringify({ samples: [{ t: now - 4000, used: 200000 }] }));
+
+  const outA = stripAnsi(
+    render({
+      ...fixedPayload(160),
+      session_id: sidA,
+      context_window: { total_input_tokens: 52000, context_window_size: 1000000, used_percentage: 5.2 },
+    })
+  );
+  const outB = stripAnsi(
+    render({
+      ...fixedPayload(160),
+      session_id: sidB,
+      context_window: { total_input_tokens: 204000, context_window_size: 1000000, used_percentage: 20.4 },
+    })
+  );
+  assert.ok(outA.includes('500 tok/s'), `session A isolated:\n${outA}`);
+  assert.ok(outB.includes('1.0k tok/s'), `session B isolated:\n${outB}`);
+  assert.equal(JSON.parse(fs.readFileSync(fileA, 'utf8')).samples.at(-1).used, 52000);
+  assert.equal(JSON.parse(fs.readFileSync(fileB, 'utf8')).samples.at(-1).used, 204000);
+});
+
+test('payload vcs.dirty overrides .git mtime heuristic while preserving diverged [⇅]', () => {
+  const repoRoot = fs.mkdtempSync(path.join(tmpHome, 'git-vcs-dirty-'));
+  const gitDir = path.join(repoRoot, '.git');
+  fs.mkdirSync(path.join(gitDir, 'refs', 'heads'), { recursive: true });
+  fs.mkdirSync(path.join(gitDir, 'refs', 'remotes', 'origin'), { recursive: true });
+  fs.writeFileSync(path.join(gitDir, 'HEAD'), 'ref: refs/heads/main\n');
+  fs.writeFileSync(path.join(gitDir, 'refs', 'heads', 'main'), '1111111111111111\n');
+  fs.writeFileSync(path.join(gitDir, 'refs', 'remotes', 'origin', 'main'), '2222222222222222\n');
+  fs.writeFileSync(path.join(gitDir, 'index'), 'idx');
+
+  // Force clean dirty=false via payload.vcs even if index mtime >= ref mtime
+  const cleanLine = stripAnsi(
+    render({
+      ...fixedPayload(180),
+      cwd: repoRoot,
+      workspace: { current_dir: repoRoot },
+      vcs: { type: 'git', branch: 'main', dirty: false },
+    })
+  );
+  assert.ok(cleanLine.includes('git:(main) [⇅]'), `clean + diverged preserved:\n${cleanLine}`);
+  assert.ok(!cleanLine.includes('git:(main*)'), `payload dirty=false wins:\n${cleanLine}`);
+
+  // Force dirty=true via payload.vcs
+  const dirtyLine = stripAnsi(
+    render({
+      ...fixedPayload(180),
+      cwd: repoRoot,
+      workspace: { current_dir: repoRoot },
+      vcs: { type: 'git', branch: 'main', dirty: true },
+    })
+  );
+  assert.ok(dirtyLine.includes('git:(main*) [⇅]'), `dirty=true + diverged:\n${dirtyLine}`);
+});
+
+test('needs_you_count renders high-priority ●N badge and custom AGLINE_HEALTH_FILE works', () => {
+  const customHealth = path.join(tmpHome, 'custom-health.json');
+  fs.writeFileSync(
+    customHealth,
+    JSON.stringify({
+      sessions: { 'sess-ext': { level: 'warn', action: 'compact', steps: 250, updatedAt: Date.now() } },
+    })
+  );
+  const prevEnv = process.env.AGLINE_HEALTH_FILE;
+  process.env.AGLINE_HEALTH_FILE = customHealth;
+  try {
+    const out = stripAnsi(
+      render({
+        ...fixedPayload(160),
+        session_id: 'sess-ext',
+        needs_you_count: 3,
+      })
+    );
+    assert.ok(out.includes('●3'), `needs_you badge present:\n${out}`);
+    assert.ok(out.includes('⚠️ 250s · /compact'), `custom health file read:\n${out}`);
+  } finally {
+    if (prevEnv === undefined) delete process.env.AGLINE_HEALTH_FILE;
+    else process.env.AGLINE_HEALTH_FILE = prevEnv;
+    fs.rmSync(customHealth, { force: true });
+  }
+});
+
+test('compareSemver and validateConfig handle theme and barStyle', () => {
+  assert.equal(compareSemver('0.4.0', '0.3.0'), 1);
+  assert.equal(compareSemver('0.4.0', '0.4.0'), 0);
+  assert.equal(compareSemver('0.3.9', '0.4.0'), -1);
+  assert.equal(compareSemver('v1.0.0', '0.9.9'), 1);
+  assert.deepEqual(validateConfig({ theme: 'tokyo', barStyle: 'smooth' }), []);
+  assert.equal(validateConfig({ theme: 'neon-bogus' }).length, 1);
+  assert.equal(validateConfig({ barStyle: 'invalid' }).length, 1);
+});
+
+test('CLI subcommands: preview, theme, and config work end-to-end in isolated HOME', () => {
+  const home = cliHome();
+
+  const p = runCli(home, ['preview', '--bar', 'smooth', '--width', '165']);
+  assert.equal(p.status, 0, p.stderr);
+  assert.ok(p.stdout.includes('agline 0.4.0 preview'), p.stdout);
+  assert.ok(p.stdout.includes('247k/512k'), p.stdout);
+  assert.ok(p.stdout.includes('⟳ auto'), p.stdout);
+  assert.ok(p.stdout.includes('●2'), p.stdout);
+
+  const pt = runCli(home, ['preview', '--all-themes', '--width', '140']);
+  assert.equal(pt.status, 0, pt.stderr);
+  for (const t of THEMES) assert.ok(pt.stdout.includes(t), `theme ${t} shown`);
+
+  const th = runCli(home, ['theme', 'tokyo']);
+  assert.equal(th.status, 0, th.stderr);
+  assert.ok(th.stdout.includes("theme set to 'tokyo'"));
+
+  const cfgSet = runCli(home, ['config', 'barStyle', 'smooth']);
+  assert.equal(cfgSet.status, 0, cfgSet.stderr);
+  assert.equal(runCli(home, ['config', 'barStyle']).stdout.trim(), '"smooth"');
+  assert.equal(runCli(home, ['config', 'theme']).stdout.trim(), '"tokyo"');
+
+  const cfgShow = runCli(home, ['config']);
+  assert.equal(cfgShow.status, 0, cfgShow.stderr);
+  assert.ok(cfgShow.stdout.includes('(custom)'));
+
+  const cfgReset = runCli(home, ['config', 'reset']);
+  assert.equal(cfgReset.status, 0, cfgReset.stderr);
+  assert.equal(runCli(home, ['config', 'theme']).stdout.trim(), '"auto"');
+  assert.equal(runCli(home, ['config', 'barStyle']).stdout.trim(), '"blocks"');
 });

@@ -3,7 +3,7 @@
 A zero-dependency, single-line statusline HUD for **Google Antigravity CLI** (`agy`).
 One Node.js ESM file — no `npm install`, no build step. Node 18+ is enough.
 
-Inspired by agy-hud (MIT) by AllenMuu — rewritten from scratch for Antigravity CLI 1.4.3–1.6.x's statusline protocol.
+Inspired by agy-hud (MIT) by AllenMuu — built for Antigravity CLI `1.4.3`–`1.6.x`'s statusline protocol.
 
 ![agline in action](docs/demo.svg)
 
@@ -12,20 +12,34 @@ Inspired by agy-hud (MIT) by AllenMuu — rewritten from scratch for Antigravity
 ## What it shows
 
 ```
-◐ [Gemini Neon · XH] │ veyra git:(main*) [auto-edit] │ Context ▰▰▰▰▰▱▱▱▱▱ 48% (247k/512k · ⚡94%) │ ETA 18m │ 1.0k tok/s │ 5h ▰▰▰▰▰▱ 89% · 3h48m · Wk ▰▰▰▰▰▱ 87% · 6d6h │ 3p5h ▰▰▰▰▰▰ 100% · 3pWk ▰▱▱▱▱▱ 15%
+◐ [Gemini Neon · XH] │ veyra git:(main*) [auto-edit] │ Context ████▉░░░░░ 48% (247k/512k · ⚡94%) │ ETA 18m │ 1.2k tok/s │ 5h █████▍ 89% · 3h48m · Wk █████▎ 87% · 6d6h │ 3p5h ██████ 100% · 3pWk ▉░░░░░ 15%
 ```
 
 - **Activity indicator** attached to the model badge: spinner (`◐ ◓ ◑ ◒`) while active, `!` + `confirm` when awaiting tool approval, `✕` on error
-- **Model badge** (bold bright cyan), with a compact effort tag (`· XH` / `H` / `M` / `L` / `MAX` / `MIN`) from `model.effort` (deduplicating trailing `(XHigh)` / `(High)` / `(Extra)` qualifiers)
-- **Workspace + VCS** branch, dirty `*`, `[⇅]` when local/`origin` hashes differ (pure filesystem reads for git, with fallback to `vcs.branch`/`vcs.dirty` for `jj`/`hg`). `.git` is found by walking up from the workspace directory, with a fallback to `workspace.project_dir`. Linked worktrees resolve via `commondir`.
-- **Mode & activity** badges from `cycle_mode` (`[auto-edit]`, `[auto]`, `[plan]`), `[sbx]` when sandboxed, Vim mode (`[NOR]`/`[INS]`/`[VIS]`), artifact count (`art:5`), and live task counters (`sub:N`, `bg:N`, `q:N`)
-- **Context** bar from `context_window.used_percentage` (green → yellow at `contextWarning` → red at `contextCritical`), with token count, inferred auto-compaction ceiling on `agy >= 1.5.30` (`247k/512k`), and cache-hit percent (`⚡94%`). When aligned with the auto-compaction ceiling, high usage shows calm inline `⟳ auto` (`85%–99%`) / `⟳ compact` (`>= 100%`) cues instead of an alarmist `⚠️ /compact`.
-- **ETA** to context compaction/exhaustion from a rolling burn-rate (`~/.config/agline/burn-state.json`, kept per `session_id`), automatically aligned with the active auto-compaction ceiling (`~512k` or `AGY_CLI_AUTO_COMPACT_OVERRIDE`)
-- **Quota** 5h / weekly buckets with reset countdowns (skipping disabled buckets and supporting count-based `remaining_amount`). First-party Gemini / Orchestrator models lead with the `gemini` family; third-party models lead with `3p`. The secondary family rides along in its own compact segment (`3p5h`/`3pWk` or `G5h`/`GWk`, no countdowns — disable via `showSecondaryQuota`)
-- **Burn rate** — live token throughput (`1.0k tok/s`) from the recent output/thinking burst, decaying on every tick while the agent is working
-- **Optional**: `agy-guardian` health badge (`showHealth: true`) and session spend `$0.42` (`showCost: false`, opt-in for PAYG / API-key users)
+- **Model badge** with a compact effort tag (`· XH` / `H` / `M` / `L` / `MAX` / `MIN`) from `model.effort` (deduplicating trailing `(XHigh)` / `(High)` / `(Extra)` qualifiers while keeping variants like `Orchestrator (Neon)`)
+- **Workspace + VCS** branch, dirty `*`, `[⇅]` when local/`origin` hashes differ. Prefers `vcs.dirty` from `agy` when present, falls back to pure filesystem `.git` reads (walking up from cwd and `workspace.project_dir`, resolving linked worktrees via `commondir`) and `jj`/`hg` via `payload.vcs`
+- **Mode & runtime signals**: `cycle_mode` (`[auto-edit]`, `[auto]`, `[plan]`), `[sbx]` when sandboxed, Vim mode (`[NOR]`/`[INS]`/`[VIS]`/`[V-L]`), artifact count (`art:5`), live counters (`sub:N`, `bg:N`, `q:N`), and cross-session `needs_you` (`●N`)
+- **Context** bar from `context_window.used_percentage` (`blocks` `▰▱`, `smooth` 8-step `▏▎▍▌▋▊▉█`, or `dots` `●○`), with token count, inferred auto-compaction ceiling on `agy >= 1.5.30` (`247k/512k`), and cache-hit percent (`⚡94%`, highlighted yellow if cache drops `<40%`). When aligned with the auto-compaction ceiling, high usage shows calm inline `⟳ auto` (`85%–99%`) / `⟳ compact` (`>= 100%`) cues instead of an alarmist `⚠️ /compact`
+- **ETA** to context compaction/exhaustion from lock-free per-session burn samples (`~/.config/agline/sessions/<session_id>.json`), automatically aligned with the active auto-compaction ceiling (`~512k` or `AGY_CLI_AUTO_COMPACT_OVERRIDE`)
+- **Burn rate** — live token throughput (`1.2k tok/s`) from the recent output/thinking burst, decaying on every tick while the agent is working
+- **Quota** 5h / weekly buckets with reset countdowns (skipping disabled buckets and supporting count-based `remaining_amount`). First-party Gemini / Orchestrator models lead with `gemini`; third-party models lead with `3p`. The secondary family rides along in its own compact segment (`3p5h`/`3pWk` or `G5h`/`GWk`, no countdowns — disable via `showSecondaryQuota`)
+- **Themes & legibility**: `auto` (default, crisp on both dark and light terminals), `dark`, `light`, `tokyo` (Tokyo Night truecolor with automatic ANSI fallback), and `mono`. Full CJK/fullwidth/emoji width measurement so non-ASCII workspaces never wrap. Respects `NO_COLOR`
+- **Optional**: opt-in session spend (`showCost: true` → `$0.42`) and external session health badges (`showHealth: true`, reading `AGLINE_HEALTH_FILE`, `~/.config/agline/health.json`, or `~/.config/agy-guardian/health.json` if present)
 
-Segments drop progressively to fit the terminal width. Secondary quota folds before primary session details; badges fold before context token counts (`247k/512k · ⚡94%`); while working live `tok/s` stays ahead of secondary quota, and while idle burn rate drops first. Then ETA → weekly quota → countdowns → `…` truncation. Percentages render at natural width with a single space (`9%`, `45%`, `100%`), and countdowns are compact (`2h46m`, `3d4h`). ANSI-aware: never cuts inside an escape sequence. Respects `NO_COLOR`.
+Segments fold progressively to fit any terminal width: secondary quota folds before primary details, badges fold before context token counts (`247k/512k · ⚡94%`), live `tok/s` stays ahead of secondary quota while working, and then ETA → weekly quota → countdowns → `…` truncation.
+
+## Why agline (vs built-in `usageIndicators`)
+
+`agy 1.5.28+` ships opt-in `usageIndicators` (`ctx 42%` + single-family quota). `agline` goes further in one compact line:
+
+| Capability | Built-in `usageIndicators` | `agline` |
+| --- | --- | --- |
+| Auto-compact ceiling visibility | Percentage only (`ctx 48%`) | Percentage + exact ratio (`247k/512k`) + `⟳ auto` / `⟳ compact` |
+| Prompt cache hit rate | — | Live `⚡94%` (flags cache collapse `<40%`) |
+| Live throughput & time to compact | — | Real-time `tok/s` + ceiling-aligned `ETA` |
+| Dual quota visibility | Active model family only | Primary `5h`/`Wk` + secondary `3p`/`G` family side-by-side |
+| Themes & high-resolution bars | Built-in | 5 themes (`auto`/`dark`/`light`/`tokyo`/`mono`) + 8-step `smooth` bars |
+| Multi-session & runtime glance | Split across panels | Git branch/dirty/`[⇅]`, `[sbx]`, `sub:N`, `bg:N`, `confirm`, `●N` |
 
 ## Install
 
@@ -35,15 +49,12 @@ npx @sqwlly/agline install
 
 (Straight from npm — no clone needed. The GitHub form `npx github:sqwlly/agline install` also works.)
 
-npx is only the delivery mechanism: the installer copies `agline.mjs` to a stable location,
-`~/.local/share/agline/agline.mjs`, and points the statusLine at that path — so every render
-runs plain `node` on a local file (~40 ms), independent of the npx cache.
+`npx` is only the delivery mechanism: the installer copies `agline.mjs` to a stable location,
+`~/.local/share/agline/agline.mjs`, and points `statusLine` at that path — so every render
+runs plain `node` on a local file (~35–40 ms), independent of the npx cache.
 
 It also symlinks the `agline` command into `~/.local/bin` (`~/.local/bin/agline` → the installed
-copy), so after install you can run `agline doctor`, `agline uninstall`, etc. directly — no npx
-needed. If `~/.local/bin` is not on your PATH the installer prints the one-line `export` to add it,
-and if a non-agline file already sits at `~/.local/bin/agline` the shim is skipped with a warning
-instead of clobbering it.
+copy), so after install you can run `agline preview`, `agline theme`, `agline config`, `agline doctor`, `agline update`, `agline uninstall` directly — no `npx` needed. If `~/.local/bin` is not on your PATH the installer prints the one-line `export` to add it, and if a non-agline file already sits at `~/.local/bin/agline` the shim is skipped with a warning instead of clobbering it.
 
 This creates `~/.config/agline/config.json` (from built-in defaults, if missing), copies
 `agline.mjs` to `~/.local/share/agline/`, and patches
@@ -63,18 +74,44 @@ agline itself. The current `settings.json` is also copied to `settings.json.bak`
 evidence (an existing `.bak` is kept — the oldest wins; it is never restored wholesale). The
 installer refuses to touch a `settings.json` that is not valid JSON, and is idempotent on re-run.
 
+## Preview, Themes & Config CLI
+
+Inspect how `agline` looks across realistic `agy 1.6.x` states without waiting for a long session:
+
+```sh
+agline preview                        # 6 realistic scenarios (48%, 92%, 102%, Orchestrator, Claude+CJK, 80 cols)
+agline preview --bar smooth           # try 8-level sub-character smooth bars
+agline preview --all-themes           # compare auto, dark, light, tokyo, mono side by side
+
+agline theme                          # list themes with live samples
+agline theme tokyo                    # switch theme (auto | dark | light | tokyo | mono)
+
+agline config                         # show effective config & customized keys
+agline config barStyle smooth         # set any key atomically with validation
+agline config showCost true           # enable USD spend badge (useful for PAYG / GEMINI_API_KEY)
+agline config reset                   # restore built-in defaults
+```
+
+## Update & Doctor
+
+```sh
+agline doctor                         # offline health check (node, settings, shim, config, state dir)
+agline doctor --check-update          # also check npm registry for a newer version
+agline update                         # check npm and upgrade the local copy in place
+```
+
 ## Uninstall
 
 ```sh
 agline uninstall        # or: npx @sqwlly/agline uninstall
 ```
 
-Restore is **field-level**: if agline's statusLine is active, only that one field is set back to
+Restore is **field-level**: if agline's `statusLine` is active, only that one field is set back to
 its pre-install value (from the install receipt, falling back to the `statusLine` field inside
 `settings.json.bak`, falling back to simply removing the field agline added). Every other key —
 including ones you edited *after* installing agline — is left exactly as-is. A restore candidate
 pointing at agline itself is coerced to removal, and a corrupt `settings.json` is refused
-byte-for-byte with the evidence paths printed. If the statusLine now belongs to another tool, it
+byte-for-byte with the evidence paths printed. If the `statusLine` now belongs to another tool, it
 is left untouched (agline's own files are still removed). Then `~/.local/share/agline` and the
 `~/.local/bin/agline` shim are removed (only when it is agline's own; foreign files are left
 alone). The receipt, the `.bak`, and your config in `~/.config/agline/` are kept for manual
@@ -82,38 +119,15 @@ recovery; delete them manually if unwanted.
 
 ## Windows (best-effort)
 
-Windows (win32) is supported on a best-effort basis — it is implemented and unit-tested but not
-exercised on real Windows hardware in CI.
-
-What works the same: `install` / `uninstall` / `doctor`, the statusLine wiring in
-`settings.json`, and the statusline renderer itself (pure Node, no shell-outs).
-
-What's different:
+Windows (win32) is supported on a best-effort basis — it is implemented and unit-tested in Windows CI.
 
 - **No symlink.** Instead of the POSIX `~/.local/bin/agline` symlink, install writes a small
   `agline.cmd` CMD wrapper (tagged with a `:: agline shim` marker line so uninstall/doctor can
   tell it apart from foreign files — a file without the marker is never touched).
-- **Shim location.** The wrapper goes to `%APPDATA%\npm` (the npm global prefix, already on PATH
-  for typical Node installs) when that directory exists; otherwise to `%USERPROFILE%\.local\bin`,
-  and the installer prints a `setx PATH "%PATH%;%USERPROFILE%\.local\bin"` hint — open a **new
-  terminal** afterwards, `setx` does not affect the current one.
-- **settings.json** gets an unquoted command (`node C:\…\agline.mjs`) — Antigravity's Windows
-  statusline runner takes quotes literally, so the install path must not contain spaces
-  (install prints a warning if it does); the file stays ordinary JSON.
-
-If something is off on Windows, please open an issue at
-https://github.com/sqwlly/agline/issues with the full output of `agline doctor`.
-
-## Doctor
-
-```sh
-agline doctor           # or: npx @sqwlly/agline doctor
-```
-
-Prints a health report — node version, statusLine wiring in `settings.json`, installed-copy
-version vs the binary you're running, the `~/.local/bin/agline` command shim (and whether
-`~/.local/bin` is on PATH), config validity, state-dir writability — and exits 1 when something
-is broken (0 otherwise). No network calls.
+- **Shim location.** The wrapper goes to `%APPDATA%\npm` when that directory exists; otherwise
+  to `%USERPROFILE%\.local\bin`, with a `setx PATH` hint.
+- **`settings.json`** gets an unquoted command (`node C:\…\agline.mjs`) because Antigravity's
+  Windows statusline runner takes quotes literally, so the install path must not contain spaces.
 
 ## Config
 
@@ -121,6 +135,8 @@ is broken (0 otherwise). No network calls.
 
 ```json
 {
+  "theme": "auto",
+  "barStyle": "blocks",
   "barWidth": 10,
   "quotaBarWidth": 6,
   "maxWidth": null,
@@ -141,7 +157,9 @@ is broken (0 otherwise). No network calls.
 }
 ```
 
-- `barWidth` / `quotaBarWidth` — cells in the context / quota bars (`▰`/`▱`)
+- `theme` — color palette: `auto` (adaptive light + dark ANSI), `dark`, `light`, `tokyo` (Tokyo Night truecolor with ANSI fallback), `mono`
+- `barStyle` — progress bar glyphs: `blocks` (`▰▱`), `smooth` (8-step `▏▎▍▌▋▊▉█` / `░`), `dots` (`●○`)
+- `barWidth` / `quotaBarWidth` — cells in the context / quota bars
 - `maxWidth` — hard cap for the rendered line; `null` uses `terminal_width` from the payload (fallback 80), minus 2, floor 40
 - `contextWarning` / `contextCritical` — percent thresholds for yellow / red (and inline `⟳ auto` / `⚠️ /compact` cues)
 - `burnWindowMs` — burst window in milliseconds for the live tok/s measurement (`0..120000`)
@@ -152,11 +170,11 @@ is broken (0 otherwise). No network calls.
 
 | Path | Purpose |
 | --- | --- |
-| `agline.mjs` | the entire statusline + CLI (`node agline.mjs [install\|uninstall\|doctor\|--version\|--help]`) |
+| `agline.mjs` | the entire statusline + CLI (`node agline.mjs [install\|uninstall\|preview\|theme\|config\|doctor\|update]`) |
 | `config.example.json` | documented defaults (reference only; the installer embeds them) |
-| `~/.local/bin/agline` | command shim → `~/.local/share/agline/agline.mjs` (POSIX; created by install, removed by uninstall). On Windows: `agline.cmd` in `%APPDATA%\npm` or `%USERPROFILE%\.local\bin` |
+| `~/.local/bin/agline` | command shim → `~/.local/share/agline/agline.mjs` (POSIX; `agline.cmd` on Windows) |
 | `~/.config/agline/config.json` | runtime config (not in repo) |
-| `~/.config/agline/burn-state.json` | ETA burn-rate samples (runtime) |
+| `~/.config/agline/sessions/` | per-session lock-free ETA & burn-rate samples (auto-pruned after 7 days) |
 
 ## Development
 
@@ -166,7 +184,7 @@ Zero dependencies — no `npm install` needed, ever.
 npm test   # node --test (node:test + node:assert only)
 ```
 
-CI runs `node --check agline.mjs` and `npm test` on node 18/20/22 (`.github/workflows/ci.yml`).
+CI runs `node --check agline.mjs` and `npm test` on Node 18/20/22 on Ubuntu and Node 20/22 on Windows (`.github/workflows/ci.yml`). Pushing a `v*` tag triggers `.github/workflows/release.yml` to verify tests, create a GitHub Release, and publish to npm when `NPM_TOKEN` is configured.
 
 ## Changelog
 
