@@ -3,6 +3,22 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - 2026-12-21
+
+### Added
+
+- **`line` progress bar style (new default)**: crisp Box-Drawing heavy/light rail (`━━━━━─────`) sharing the exact glyph family as `│` separators — zero mid-bar gaps, universal monospace font support, and clear thick/thin contrast even in monochrome.
+
+### Changed
+
+- **Honest opt-in output throughput (`showBurnRate: false` by default)**:
+  - Hidden by default because `agy` reports step-end token totals rather than streaming per-token decode ticks (leaving trustworthy ceiling-aligned `~ETA` on by default and trimming the full line to ~127 cols).
+  - When explicitly enabled (`agline config showBurnRate true`), `computeEtaFromSamples()` now measures strictly `total_output_tokens` growth (never file-read / tool-output context spikes), handles split `used`/`out` tick pairs without distortion, holds the completed step's exact average instead of artificially decaying while waiting on tools, and restores the explicit `tok/s` unit.
+
+### Fixed
+
+- **Eliminated mid-bar black gap in `barStyle: "smooth"`**: themes with known background polarity (`tokyo`, `dark`, `light`) now paint the partial block (`▏▎▍▌▋▊▉`) and trailing rail with a unified track background color; `auto`, `mono`, and `NO_COLOR` render integer `█`/`░` cells so a partial block never leaves a dark background notch next to `░`.
+
 ## [0.5.1] - 2026-12-21
 
 ### Fixed

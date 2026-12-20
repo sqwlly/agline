@@ -10,7 +10,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.5.1';
+const VERSION = '0.5.2';
 
 const HOME = os.homedir();
 const CONFIG_DIR = path.join(HOME, '.config', 'agline');
@@ -30,18 +30,18 @@ const STDIN_OVERALL_MS = 2000;
 const STDIN_IDLE_MS = 100;
 
 const THEMES = ['auto', 'dark', 'light', 'tokyo', 'mono'];
-const BAR_STYLES = ['blocks', 'smooth', 'dots'];
+const BAR_STYLES = ['line', 'blocks', 'smooth', 'dots'];
 
 const DEFAULTS = {
   theme: 'auto',
-  barStyle: 'smooth',
+  barStyle: 'line',
   barWidth: 10,
   maxWidth: null,
   contextWarning: 70,
   contextCritical: 85,
   burnWindowMs: 2500,
   showEta: true,
-  showBurnRate: true,
+  showBurnRate: false,
   showQuota: true,
   showSecondaryQuota: true,
   showGit: true,
@@ -104,6 +104,8 @@ function resolveTheme(name = 'auto', { env = process.env, forceTruecolor = false
       sep: dim,
       amt: bold,
       needsYou: bold,
+      barFg: null,
+      barTrackBg: null,
     };
   }
 
@@ -134,6 +136,8 @@ function resolveTheme(name = 'auto', { env = process.env, forceTruecolor = false
       sep: (t) => rgb(86, 95, 137, t), // #565f89
       amt: (t) => rgb(125, 207, 255, t, true),
       needsYou: (t) => rgb(255, 158, 100, t, true),
+      barFg: { ok: '38;2;158;206;106', warn: '38;2;224;175;104', crit: '38;2;247;118;142' },
+      barTrackBg: '48;2;47;53;73', // #2f3549 seamless track rail
     };
   }
 
@@ -164,6 +168,8 @@ function resolveTheme(name = 'auto', { env = process.env, forceTruecolor = false
       sep: gray,
       amt: (t) => esc('1;36', t),
       needsYou: (t) => esc('1;93', t),
+      barFg: { ok: '32', warn: '33', crit: '31' },
+      barTrackBg: '48;5;238',
     };
   }
 
@@ -194,6 +200,8 @@ function resolveTheme(name = 'auto', { env = process.env, forceTruecolor = false
       sep: dim,
       amt: (t) => esc('1;34', t),
       needsYou: (t) => esc('1;31', t),
+      barFg: { ok: '32', warn: '33', crit: '31' },
+      barTrackBg: '48;5;252',
     };
   }
 
@@ -225,6 +233,8 @@ function resolveTheme(name = 'auto', { env = process.env, forceTruecolor = false
     sep: dim,
     amt: (t) => esc('1;36', t),
     needsYou: (t) => esc('1;33', t),
+    barFg: null,
+    barTrackBg: null,
   };
 }
 
@@ -482,7 +492,7 @@ function loadConfig() {
 
 const SMOOTH_PARTIALS = ['', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
 
-function bar(pct, width, style = 'blocks') {
+function bar(pct, width, style = 'line') {
   const clamped = Math.max(0, Math.min(100, pct));
   if (style === 'smooth') {
     const totalEighths = Math.round((clamped / 100) * width * 8);
@@ -493,10 +503,43 @@ function bar(pct, width, style = 'blocks') {
     return { filled: '█'.repeat(full) + partial, empty: '░'.repeat(emptyCount) };
   }
   const filled = Math.round((clamped / 100) * width);
+  if (style === 'blocks') {
+    return { filled: '▰'.repeat(filled), empty: '▱'.repeat(width - filled) };
+  }
   if (style === 'dots') {
     return { filled: '●'.repeat(filled), empty: '○'.repeat(width - filled) };
   }
-  return { filled: '▰'.repeat(filled), empty: '▱'.repeat(width - filled) };
+  // 'line' (default): Box Drawing heavy/light rail — zero mid-bar gap, universal font support.
+  return { filled: '━'.repeat(filled), empty: '─'.repeat(width - filled) };
+}
+
+function renderBar(pct, width, style, level, th) {
+  const fillFn = level === 'crit' ? th.crit : level === 'warn' ? th.warn : th.ok;
+  if (style === 'smooth') {
+    const clamped = Math.max(0, Math.min(100, pct));
+    if (!NO_COLOR && th.barTrackBg && th.barFg?.[level]) {
+      // Seamless 8-step bar: paint the partial block's right side and trailing track
+      // with the same background rail color so ▏▎▍▌ never leaves a black gap next to ░.
+      const totalEighths = Math.round((clamped / 100) * width * 8);
+      const full = Math.floor(totalEighths / 8);
+      const rem = totalEighths % 8;
+      const partial = rem > 0 ? SMOOTH_PARTIALS[rem] : '';
+      const emptyCount = Math.max(0, width - full - (partial ? 1 : 0));
+      const fg = th.barFg[level];
+      const bg = th.barTrackBg;
+      let out = '';
+      if (full > 0) out += esc(fg, '█'.repeat(full));
+      if (partial) out += esc(`${fg};${bg}`, partial);
+      if (emptyCount > 0) out += esc(bg, ' '.repeat(emptyCount));
+      return out;
+    }
+    // Unknown terminal background polarity (auto) or NO_COLOR/mono: use integer █/░
+    // so a partial block never leaves a bare-background gap next to ░.
+    const filled = Math.round((clamped / 100) * width);
+    return `${fillFn('█'.repeat(filled))}${th.muted('░'.repeat(width - filled))}`;
+  }
+  const cb = bar(pct, width, style);
+  return `${fillFn(cb.filled)}${th.muted(cb.empty)}`;
 }
 
 const ETA_CAP_MINS = 7 * 24 * 60;
@@ -656,8 +699,9 @@ function computeEtaFromSamples(
     if (idle) s.idle = true;
     return s;
   };
-  const stepGrew = (a, b) =>
-    b.used > a.used || (typeof b.out === 'number' && typeof a.out === 'number' && b.out > a.out);
+  const hasOut = (s) => typeof s?.out === 'number';
+  const outGrewStep = (a, b) => hasOut(a) && hasOut(b) && b.out > a.out;
+  const stepGrew = (a, b) => b.used > a.used || outGrewStep(a, b);
 
   let samples = Array.isArray(prevSamples)
     ? prevSamples.filter(
@@ -666,7 +710,12 @@ function computeEtaFromSamples(
     : [];
 
   const last = samples[samples.length - 1];
-  if (last && used < 0.7 * last.used) samples = []; // new session / compaction
+  if (
+    last &&
+    (used < 0.7 * last.used || (out !== null && typeof last.out === 'number' && out < last.out))
+  ) {
+    samples = []; // new session / compaction
+  }
 
   const cur = samples[samples.length - 1];
   const prev = samples[samples.length - 2];
@@ -691,45 +740,47 @@ function computeEtaFromSamples(
 
   if (samples.length < 2) return { eta: null, rate: null, samples };
 
-  // Live burn rate (tok/s): measure recent active token growth within burstWindowMs
-  // without waiting for the 60s ETA history span and without diluting across idle plateaus.
-  // While agentState is active ('working'), include live elapsed time up to `now` so the rate
-  // refreshes dynamically on every statusline tick instead of freezing between steps.
-  let endIdx = samples.length - 1;
-  while (endIdx > 0 && !stepGrew(samples[endIdx - 1], samples[endIdx])) endIdx--;
+  // Output throughput (tok/s, opt-in via showBurnRate): measure ONLY genuine
+  // model output/thinking growth (`total_output_tokens`), never context input
+  // spikes from file reads or tool results, and hold the completed step's
+  // exact duration instead of artificially decaying it while waiting on tools.
+  let outEndIdx = samples.length - 1;
+  while (outEndIdx > 0 && !outGrewStep(samples[outEndIdx - 1], samples[outEndIdx])) outEndIdx--;
+  let crossedIdleBoundary = false;
+  if (outEndIdx > 0 && outEndIdx < samples.length - 1) {
+    for (let i = outEndIdx; i < samples.length - 1; i++) {
+      if (samples[i].idle) {
+        crossedIdleBoundary = true;
+        break;
+      }
+    }
+  }
   let rate = null;
-  if (
-    endIdx > 0 &&
-    endIdx === samples.length - 1 &&
-    (now - samples[endIdx].t <= RATE_WINDOW_MS || isWorking)
-  ) {
+  if (outEndIdx > 0 && !crossedIdleBoundary && now - samples[outEndIdx].t <= RATE_WINDOW_MS) {
     const winMs =
       typeof burstWindowMs === 'number' && Number.isFinite(burstWindowMs) && burstWindowMs >= 0
         ? burstWindowMs
         : RATE_BURST_MS;
     const minSpanMs = Math.min(RATE_MIN_SPAN_MS, winMs);
-    let startIdx = endIdx;
-    while (
-      startIdx > 0 &&
-      stepGrew(samples[startIdx - 1], samples[startIdx]) &&
-      (startIdx === endIdx ||
-        samples[endIdx].t - samples[startIdx - 1].t <= winMs ||
-        samples[endIdx].t - samples[startIdx].t < minSpanMs)
-    ) {
-      startIdx--;
+    let outStartIdx = outEndIdx - 1;
+    while (outStartIdx > 0 && !samples[outStartIdx].idle) {
+      const prevIsOut = outGrewStep(samples[outStartIdx - 1], samples[outStartIdx]);
+      const prevIsUsedOnly = !prevIsOut && samples[outStartIdx].used > samples[outStartIdx - 1].used;
+      const span = samples[outEndIdx].t - samples[outStartIdx].t;
+      const mergedSpan = samples[outEndIdx].t - samples[outStartIdx - 1].t;
+      if (prevIsOut && (mergedSpan <= winMs || span < minSpanMs)) {
+        outStartIdx--;
+      } else if (prevIsUsedOnly && span < minSpanMs) {
+        // Merge a <1s split `used`→`out` step-end tick pair emitted by agy.
+        outStartIdx--;
+      } else {
+        break;
+      }
     }
-    const dIn = samples[endIdx].used - samples[startIdx].used;
-    const dOut =
-      typeof samples[endIdx].out === 'number' && typeof samples[startIdx].out === 'number'
-        ? samples[endIdx].out - samples[startIdx].out
-        : 0;
-    const burstUsed = Math.max(dIn, dOut);
-    const burstMs =
-      isWorking && now > samples[endIdx].t
-        ? now - samples[startIdx].t
-        : samples[endIdx].t - samples[startIdx].t;
-    if (burstUsed > 0 && burstMs > 0) {
-      rate = (burstUsed / Math.max(burstMs, 1000)) * 60000; // tokens per minute
+    const dOut = samples[outEndIdx].out - samples[outStartIdx].out;
+    const burstMs = samples[outEndIdx].t - samples[outStartIdx].t;
+    if (dOut > 0 && burstMs > 0) {
+      rate = (dOut / Math.max(burstMs, 1000)) * 60000; // output tokens per minute
     }
   }
 
@@ -1089,10 +1140,9 @@ function buildLine(p, cfg, opts, fx) {
 
   const isCrit = fx.pct >= cfg.contextCritical;
   const isWarn = !isCrit && fx.pct >= cfg.contextWarning;
-  const barFn = isCrit ? th.crit : isWarn ? th.warn : th.ok;
+  const level = isCrit ? 'crit' : isWarn ? 'warn' : 'ok';
   const pctFn = isCrit ? th.critBold : isWarn ? th.warnBold : th.okBold;
-  const cb = bar(fx.pct, cfg.barWidth, cfg.barStyle);
-  let ctxSeg = `${barFn(cb.filled)}${th.muted(cb.empty)} ${pctFn(`${fx.pctLabel}%`)}`;
+  let ctxSeg = `${renderBar(fx.pct, cfg.barWidth, cfg.barStyle, level, th)} ${pctFn(`${fx.pctLabel}%`)}`;
 
   const telemetry = [];
   if (cfg.showContextTokens && !dropTokens && fx.tokLabel) {
@@ -1103,7 +1153,7 @@ function buildLine(p, cfg, opts, fx) {
     }
   }
   if (cfg.showEta && !opts.dropEta && fx.eta) telemetry.push(th.muted(`~${fx.eta}`));
-  if (cfg.showBurnRate && !opts.dropRate && fx.rate) telemetry.push(th.muted(`${fmtRate(fx.rate)}/s`));
+  if (cfg.showBurnRate && !opts.dropRate && fx.rate) telemetry.push(th.muted(`${fmtRate(fx.rate)} tok/s`));
   if (cfg.showCost && !dropBadges && fx.cost) telemetry.push(th.muted(fx.cost));
   if (cfg.showHealth && fx.health && fx.health.level === 'ok' && fx.health.steps >= 50 && !dropBadges) {
     telemetry.push(th.muted(`${fx.health.steps}s`));
@@ -2428,7 +2478,7 @@ Usage:
   agline uninstall        restore/remove the statusLine setting and delete
                           ~/.local/share/agline and the command shim
   agline preview [opts]   preview realistic statusline frames in your terminal
-                          (--theme <name>, --bar <blocks|smooth|dots>, --width <n>,
+                          (--theme <name>, --bar <line|blocks|smooth|dots>, --width <n>,
                            --all-themes)
   agline theme [name]     list themes with live previews, or switch active theme
                           (${THEMES.join(', ')})
@@ -2470,6 +2520,7 @@ export {
   vlen,
   truncateAnsi,
   bar,
+  renderBar,
   fmtEta,
   fmtCountdown,
   fmtRate,

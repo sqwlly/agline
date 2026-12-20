@@ -38,6 +38,7 @@ const {
   vlen,
   truncateAnsi,
   bar,
+  renderBar,
   fmtEta,
   fmtCountdown,
   computeEtaFromSamples,
@@ -120,13 +121,15 @@ test('truncateAnsi never splits escapes, appends … only on real truncation', (
 });
 
 // ---------- bars ----------
-test('bar fill counts at 0/42/100%', () => {
-  assert.deepEqual(bar(0, 10), { filled: '', empty: '▱'.repeat(10) });
-  assert.equal(bar(42, 10).filled, '▰'.repeat(4));
-  assert.equal(bar(42, 10).empty, '▱'.repeat(6));
-  assert.equal(bar(100, 10).filled, '▰'.repeat(10));
+test('bar fill counts at 0/42/100% (default line + explicit blocks)', () => {
+  assert.deepEqual(bar(0, 10), { filled: '', empty: '─'.repeat(10) });
+  assert.equal(bar(42, 10).filled, '━'.repeat(4));
+  assert.equal(bar(42, 10).empty, '─'.repeat(6));
+  assert.equal(bar(100, 10).filled, '━'.repeat(10));
   assert.equal(bar(100, 10).empty, '');
-  assert.equal(bar(137, 10).filled, '▰'.repeat(10)); // clamps
+  assert.equal(bar(137, 10).filled, '━'.repeat(10)); // clamps
+  assert.deepEqual(bar(0, 10, 'blocks'), { filled: '', empty: '▱'.repeat(10) });
+  assert.deepEqual(bar(42, 10, 'blocks'), { filled: '▰'.repeat(4), empty: '▱'.repeat(6) });
 });
 
 // ---------- quota ----------
@@ -223,6 +226,23 @@ test('ETA: <60s span → none, increasing → value, drop>30% → reset, cap >7d
 
   r = computeEtaFromSamples(
     [
+      { t: 0, used: 1000, out: 1000 },
+      { t: 120000, used: 22000, out: 22000 },
+    ],
+    22000,
+    limit,
+    120000,
+    'idle',
+    22000
+  );
+  // rate = 21000 out tok / 2 min = 10500/min; remaining 978000 → 93.1 min → 1h33m
+  assert.equal(r.eta, '1h33m');
+  assert.equal(r.rate, 10500);
+  assert.equal(fmtRate(r.rate), '175');
+
+  // Legacy samples without total_output_tokens still compute ETA, but keep rate honest (null)
+  const noOut = computeEtaFromSamples(
+    [
       { t: 0, used: 1000 },
       { t: 120000, used: 22000 },
     ],
@@ -230,10 +250,8 @@ test('ETA: <60s span → none, increasing → value, drop>30% → reset, cap >7d
     limit,
     120000
   );
-  // rate = 21000 tok / 2 min = 10500/min; remaining 978000 → 93.1 min → 1h33m
-  assert.equal(r.eta, '1h33m');
-  assert.equal(r.rate, 10500);
-  assert.equal(fmtRate(r.rate), '175');
+  assert.equal(noOut.eta, '1h33m');
+  assert.equal(noOut.rate, null);
 
   r = computeEtaFromSamples(
     [
@@ -268,56 +286,72 @@ test('fmtRate: tok/s with a k suffix for thousands', () => {
   assert.equal(fmtRate(90000 * 60), '90.0k');
 });
 
-test('real-time burn rate: pushes immediately on token growth (<10s), reports rate before 60s, ignores idle plateaus, expires after 60s idle', () => {
+test('honest output rate: measures total_output_tokens only, ignores file-read context spikes, ignores idle plateaus, expires after 60s', () => {
   const limit = 1000000;
   // 1) Initial sample at t=0
-  let r = computeEtaFromSamples([], 50000, limit, 0);
+  let r = computeEtaFromSamples([], 50000, limit, 0, 'working', 10000);
   assert.equal(r.samples.length, 1);
   assert.equal(r.rate, null);
   assert.equal(r.eta, null);
 
-  // 2) Token growth 4s later (<10s ETA_PUSH_MS and <60s ETA_MIN_SPAN_MS):
-  //    +2400 tokens in 4s = 600 tok/s (36000 tok/min)
-  r = computeEtaFromSamples(r.samples, 52400, limit, 4000);
+  // 2) Big file read (+11,960 context tokens) + small model output (+586 out) over 12.8s:
+  //    MUST report honest 46 tok/s (from dOut), NEVER 934 tok/s (from dIn)!
+  r = computeEtaFromSamples(r.samples, 61960, limit, 12800, 'working', 10586);
   assert.equal(r.samples.length, 2);
   assert.equal(r.eta, null, 'ETA still waits for 60s span');
-  assert.equal(fmtRate(r.rate), '600', 'live tok/s shown immediately');
+  assert.equal(fmtRate(r.rate), '46', 'reports genuine output throughput (not file-read spike)');
 
-  // 3) User is idle for 3 minutes (heartbeats at 52400), then starts a new turn at t=184000
-  r = computeEtaFromSamples(r.samples, 52400, limit, 184000);
+  // 3) User is idle for 3 minutes (heartbeats unchanged), then starts a new turn at t=192800
+  r = computeEtaFromSamples(r.samples, 61960, limit, 192800, 'idle', 10586);
   assert.equal(r.rate, null, 'burn rate hides after >60s of inactivity');
 
-  // 4) 5s after the turn starts (t=189000), +3000 tokens arrive -> 600 tok/s (not diluted by the 3m idle gap)
-  r = computeEtaFromSamples(r.samples, 55400, limit, 189000);
+  // 4) 5s after the turn starts (t=197800), +3000 output tokens arrive -> 600 tok/s (not diluted by 3m idle gap)
+  r = computeEtaFromSamples(r.samples, 64960, limit, 197800, 'working', 13586);
   assert.equal(fmtRate(r.rate), '600', 'prior idle plateau excluded from burst rate');
 });
 
-test('instantaneous step responsiveness: idle->working start anchor (<60s pause) and no 15s drag across steps', () => {
+test('instantaneous step responsiveness: idle->working start anchor, split used/out pairs, and no artificial decay while waiting', () => {
   const limit = 1000000;
-  // Turn 1: t=0 -> t=4000 (+2400 tok = 600 tok/s), then turn ends (idle at t=4300)
+  // Turn 1: t=0 -> t=4000 (+2400 out = 600 tok/s), then turn ends (idle at t=4300)
   let r = computeEtaFromSamples([], 50000, limit, 0, 'working', 10000);
-  r = computeEtaFromSamples(r.samples, 52400, limit, 4000, 'working', 11000);
+  r = computeEtaFromSamples(r.samples, 52400, limit, 4000, 'working', 12400);
   assert.equal(fmtRate(r.rate), '600');
-  r = computeEtaFromSamples(r.samples, 52400, limit, 4300, 'idle', 11000);
+  r = computeEtaFromSamples(r.samples, 52400, limit, 4300, 'idle', 12400);
   assert.equal(fmtRate(r.rate), '600', 'final turn rate stays visible right after turn completes');
 
   // User reads for 20s (<60s), then submits Turn 2 at t=24300 (idle -> working, tokens unchanged)
-  r = computeEtaFromSamples(r.samples, 52400, limit, 24300, 'working', 11000);
+  r = computeEtaFromSamples(r.samples, 52400, limit, 24300, 'working', 12400);
   assert.equal(r.rate, null, 'stale rate clears when new turn begins after idle pause');
 
   // 3s into Turn 2 (t=27300), Step 1 finishes (+2400 out tokens in 3s = 800 tok/s, NOT diluted by 20s pause)
-  r = computeEtaFromSamples(r.samples, 53000, limit, 27300, 'working', 13400);
+  r = computeEtaFromSamples(r.samples, 53000, limit, 27300, 'working', 14800);
   assert.equal(fmtRate(r.rate), '800', 'first step of new turn reflects exact 3s step duration');
 
-  // Slow tool/step (+1800 out tokens over 9s = 200 tok/s at t=36300), followed by fast 3s step (+3000 out = 1.0k tok/s at t=39300)
-  r = computeEtaFromSamples(r.samples, 53500, limit, 36300, 'working', 15200);
-  assert.equal(fmtRate(r.rate), '200', 'reflects slow step immediately without dragging prior 800 tok/s');
-  r = computeEtaFromSamples(r.samples, 54000, limit, 39300, 'working', 18200);
-  assert.equal(fmtRate(r.rate), '1.0k', 'jumps immediately to 1.0k tok/s without dragging prior 9s slow step');
+  // 300ms later tool output inflates context (+3500 used, +0 out): keeps honest 800 tok/s (no spike or flicker)
+  r = computeEtaFromSamples(r.samples, 56500, limit, 27600, 'working', 14800);
+  assert.equal(fmtRate(r.rate), '800', 'tool-output context jump preserves last genuine output rate');
 
-  // Sub-second 300ms debounce tick (+400 out at t=39700) merges smoothly with the 3s step (3400 / 3.4s = 1.0k tok/s)
-  r = computeEtaFromSamples(r.samples, 54100, limit, 39700, 'working', 18600);
-  assert.equal(fmtRate(r.rate), '1.0k', 'sub-second debounce pair merges cleanly');
+  // 10s later still working on a slow shell tool (tokens unchanged): holds exact 800 tok/s instead of fake decay
+  r = computeEtaFromSamples(r.samples, 56500, limit, 37600, 'working', 14800);
+  assert.equal(fmtRate(r.rate), '800', 'no artificial live decay while waiting on tools');
+
+  // Slow step (+1800 out over 9s since t=27600 -> t=36600 -> actually next at t=46600, 19s from t=27600):
+  // test clean back-to-back steps from a fresh timeline too
+  let s = computeEtaFromSamples([], 50000, limit, 0, 'working', 10000);
+  s = computeEtaFromSamples(s.samples, 50500, limit, 9000, 'working', 11800);
+  assert.equal(fmtRate(s.rate), '200', 'reflects 9s slow step accurately');
+  s = computeEtaFromSamples(s.samples, 51000, limit, 12000, 'working', 14800);
+  assert.equal(fmtRate(s.rate), '1.0k', 'jumps immediately to 1.0k tok/s without dragging prior 9s slow step');
+
+  // Sub-second 400ms debounce tick (+400 out at t=12400) merges smoothly with the 3s step (3400 / 3.4s = 1.0k tok/s)
+  s = computeEtaFromSamples(s.samples, 51100, limit, 12400, 'working', 15200);
+  assert.equal(fmtRate(s.rate), '1.0k', 'sub-second debounce pair merges cleanly');
+
+  // Reverse split pair: used arrives at t=17400 (+4000 used, +0 out), then out arrives 300ms later at t=17700 (+1060 out)
+  // Merged span = 5.3s (17700 - 12400) -> 200 tok/s (NOT inflated 1060 / 1s = 1.1k!)
+  s = computeEtaFromSamples(s.samples, 55100, limit, 17400, 'working', 15200);
+  s = computeEtaFromSamples(s.samples, 55100, limit, 17700, 'working', 16260);
+  assert.equal(fmtRate(s.rate), '200', 'reverse split used->out pair merges across full step duration');
 });
 
 // ---------- full-render goldens ----------
@@ -328,14 +362,14 @@ function seedState() {
   const stateDir = path.join(tmpHome, '.config', 'agline');
   fs.mkdirSync(stateDir, { recursive: true });
   // burn samples: 64% → 100% of `used` over ~9 min → ETA 30m for pct 45,
-  // and a burn rate of 169870 tok / 8.93 min ≈ 19016/min ≈ 317 tok/s
+  // and an output rate of 169870 out tok / 8.93 min ≈ 19016/min ≈ 317 tok/s
   const now = Date.now();
   fs.writeFileSync(
     path.join(stateDir, 'burn-state.json'),
     JSON.stringify({
       samples: [
-        { t: now - 540000, used: 301989 },
-        { t: now - 4000, used: 471859 },
+        { t: now - 540000, used: 301989, out: 10000 },
+        { t: now - 4000, used: 471859, out: 179870 },
       ],
     })
   );
@@ -362,26 +396,30 @@ function fixedPayload(terminalWidth) {
   };
 }
 
-test('golden render at width 150: all segments, clean 4-zone v0.5 layout', () => {
+test('golden render at width 150: clean 4-zone layout with default line bar and opt-in tok/s', () => {
   seedState();
   const line = stripAnsi(render(fixedPayload(150)));
   assert.ok(!line.includes('\n'), 'exactly one line');
   assert.ok(line.startsWith('Gemini 4 Argon │'), `effort suffix stripped, no brackets:\n${line}`);
   assert.ok(!line.includes('(High)'));
-  assert.ok(line.includes(' 45%'), 'context percent');
+  assert.ok(line.includes('━━━━━───── 45%'), `default line hero bar + percent:\n${line}`);
   assert.ok(line.includes('5h 77%(2h46m)'), `5h quota with bound countdown:\n${line}`);
   assert.ok(line.includes('Wk 9%(3d4h)'), `weekly quota with bound countdown:\n${line}`);
   assert.ok(line.includes('~30m'), `compact ETA inside context zone:\n${line}`);
-  assert.ok(line.includes('317/s'), `compact burn rate inside context zone:\n${line}`);
+  assert.ok(!line.includes('tok/s'), `burn rate hidden by default:\n${line}`);
   assert.ok(line.includes(' │ '));
+
+  // Opt-in showBurnRate shows explicit tok/s unit
+  const withRate = stripAnsi(render(fixedPayload(150), { cfg: { showBurnRate: true } }));
+  assert.ok(withRate.includes('317 tok/s'), `opt-in burn rate carries explicit tok/s unit:\n${withRate}`);
 });
 
 test('golden render at width 70: burn rate and ETA fold before primary quota', () => {
   seedState();
-  const line = stripAnsi(render(fixedPayload(70)));
+  const line = stripAnsi(render(fixedPayload(70), { cfg: { showBurnRate: true } }));
   assert.ok(!line.includes('\n'));
-  assert.ok(vlen(render(fixedPayload(70))) <= 68);
-  assert.ok(!line.includes('/s'), `burn rate drops first:\n${line}`);
+  assert.ok(vlen(render(fixedPayload(70), { cfg: { showBurnRate: true } })) <= 68);
+  assert.ok(!line.includes('tok/s'), `burn rate drops first:\n${line}`);
   assert.ok(!line.includes('~30m'), `ETA drops second:\n${line}`);
   assert.ok(line.includes('Wk 9%'), `weekly quota survives:\n${line}`);
   assert.ok(line.includes('(2h46m)'), `5h countdown survives:\n${line}`);
@@ -394,7 +432,7 @@ test('golden render at width 54: weekly and countdowns dropped, hero context bar
   assert.ok(vlen(render(fixedPayload(54))) <= 52);
   assert.ok(!line.includes('Wk'), `weekly quota dropped:\n${line}`);
   assert.ok(!line.includes('2h46m'), `countdowns dropped:\n${line}`);
-  assert.ok(line.includes('████▌░░░░░ 45%'), `hero smooth context bar always survives:\n${line}`);
+  assert.ok(line.includes('━━━━━───── 45%'), `hero line context bar always survives:\n${line}`);
 });
 
 test('natural-width percent: single space before %, no padding', () => {
@@ -494,38 +532,41 @@ test('showSecondaryQuota: false hides the other family even on a wide terminal',
   }
 });
 
-test('render extracts full token usage (including cache_read_input_tokens / total_input_tokens) for real-time tok/s', () => {
+test('render tracks full token usage (cache_read_input_tokens / total_input_tokens) without false compaction reset, and reports honest opt-in output tok/s', () => {
   const stateDir = path.join(tmpHome, '.config', 'agline');
   fs.mkdirSync(stateDir, { recursive: true });
   const now = Date.now();
-  // Step 1 finished 4s ago at 80,000 total tokens (where uncached input+output was 6,000)
+  // Step 1 finished 4s ago at 80,000 total context tokens and 129,600 cumulative output tokens
   fs.writeFileSync(
     path.join(stateDir, 'burn-state.json'),
     JSON.stringify({
-      samples: [{ t: now - 4000, used: 80000 }],
+      samples: [{ t: now - 4000, used: 80000, out: 129600 }],
     })
   );
-  // Step 2 finishes now: uncached input_tokens + output_tokens is only 2,400 (< 70% of 6,000),
-  // but total_input_tokens / cache_read_input_tokens reflects full context 82,400 (+2,400 in 4s = 600/s).
+  // Step 2 finishes now: uncached input+output is only 2,400 (< 70% of 6,000),
+  // full context grew to 82,400 (+2,400), and output grew by +2,400 in 4s = 600 tok/s.
   const line = stripAnsi(
-    render({
-      ...fixedPayload(160),
-      context_window: {
-        total_input_tokens: 82400,
-        total_output_tokens: 132000,
-        context_window_size: 1000000,
-        used_percentage: 8.24,
-        remaining_percentage: 91.76,
-        current_usage: {
-          input_tokens: 1800,
-          output_tokens: 600,
-          cache_creation_input_tokens: 0,
-          cache_read_input_tokens: 80000,
+    render(
+      {
+        ...fixedPayload(160),
+        context_window: {
+          total_input_tokens: 82400,
+          total_output_tokens: 132000,
+          context_window_size: 1000000,
+          used_percentage: 8.24,
+          remaining_percentage: 91.76,
+          current_usage: {
+            input_tokens: 1800,
+            output_tokens: 600,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 80000,
+          },
         },
       },
-    })
+      { cfg: { showBurnRate: true } }
+    )
   );
-  assert.ok(line.includes('600/s'), `expected real-time 600/s in:\n${line}`);
+  assert.ok(line.includes('600 tok/s'), `expected honest 600 tok/s in:\n${line}`);
   const saved = JSON.parse(fs.readFileSync(path.join(stateDir, 'burn-state.json'), 'utf8'));
   assert.equal(saved.samples.length, 2, 'burn-state did not falsely reset on smaller uncached step delta');
   assert.equal(saved.samples[1].used, 82400);
@@ -540,51 +581,59 @@ test('concurrent sessions with different session_id do not clobber burn-state sa
     JSON.stringify({
       samples: [],
       sessions: {
-        'sess-small': [{ t: now - 4000, used: 60000 }],
-        'sess-large': [{ t: now - 5000, used: 180000 }],
+        'sess-small': [{ t: now - 4000, used: 60000, out: 10000 }],
+        'sess-large': [{ t: now - 5000, used: 180000, out: 50000 }],
       },
     })
   );
 
-  // Larger session updates to 183,000 (+3,000 in 5s = 600/s)
+  // Larger session updates (+3,000 out in 5s = 600 tok/s)
   const lineLarge = stripAnsi(
-    render({
-      ...fixedPayload(160),
-      session_id: 'sess-large',
-      context_window: {
-        total_input_tokens: 183000,
-        context_window_size: 1000000,
-        used_percentage: 18.3,
+    render(
+      {
+        ...fixedPayload(160),
+        session_id: 'sess-large',
+        context_window: {
+          total_input_tokens: 183000,
+          total_output_tokens: 53000,
+          context_window_size: 1000000,
+          used_percentage: 18.3,
+        },
       },
-    })
+      { cfg: { showBurnRate: true } }
+    )
   );
-  assert.ok(lineLarge.includes('600/s'), `expected 600/s for sess-large:\n${lineLarge}`);
+  assert.ok(lineLarge.includes('600 tok/s'), `expected 600 tok/s for sess-large:\n${lineLarge}`);
 
-  // Smaller session updates to 62,000 (+2,000 in 4s = 500/s) without triggering <70% reset against 183,000
+  // Smaller session updates (+2,000 out in 4s = 500 tok/s) without triggering <70% reset against 183,000
   const lineSmall = stripAnsi(
-    render({
-      ...fixedPayload(160),
-      session_id: 'sess-small',
-      context_window: {
-        total_input_tokens: 62000,
-        context_window_size: 1000000,
-        used_percentage: 6.2,
+    render(
+      {
+        ...fixedPayload(160),
+        session_id: 'sess-small',
+        context_window: {
+          total_input_tokens: 62000,
+          total_output_tokens: 12000,
+          context_window_size: 1000000,
+          used_percentage: 6.2,
+        },
       },
-    })
+      { cfg: { showBurnRate: true } }
+    )
   );
-  assert.ok(lineSmall.includes('500/s'), `expected 500/s for sess-small:\n${lineSmall}`);
+  assert.ok(lineSmall.includes('500 tok/s'), `expected 500 tok/s for sess-small:\n${lineSmall}`);
 });
 
-test('high-thinking output throughput (total_output_tokens) + live working decay + effort/tokens/cache/mode/art badges + active folding', () => {
-  // 1) Separate ETA (context growth) from /s (total_output_tokens throughput) + live working refresh
+test('high-thinking output throughput (total_output_tokens) + steady hold + effort/tokens/cache/mode/art badges + active folding', () => {
+  // 1) Separate ETA (context growth) from tok/s (total_output_tokens throughput) without fake decay
   const limit = 1000000;
   let r = computeEtaFromSamples([], 70000, limit, 0, 'working', 130000);
-  // 10s later: context grew by +2,000 (72,000), but thinking/output grew by +10,000 (140,000) -> 1000/s
+  // 10s later: context grew by +2,000 (72,000), thinking/output grew by +10,000 (140,000) -> 1.0k tok/s
   r = computeEtaFromSamples(r.samples, 72000, limit, 10000, 'working', 140000);
   assert.equal(fmtRate(r.rate), '1.0k', 'rate reflects 10k output/thinking burst in 10s');
-  // 10s later while still working on next step (tokens unchanged): rate dynamically decays to 10k / 20s = 500/s
+  // 10s later while still working on next step (tokens unchanged): holds exact 1.0k instead of fake decay
   r = computeEtaFromSamples(r.samples, 72000, limit, 20000, 'working', 140000);
-  assert.equal(fmtRate(r.rate), '500', 'live rate refreshes dynamically while agent_state is working');
+  assert.equal(fmtRate(r.rate), '1.0k', 'holds completed step rate while waiting on tools');
 
   // 2) Helpers: fmtEffort, fmtTokens, fmtMode
   assert.equal(fmtEffort({ effort: 'high' }), 'H');
@@ -599,7 +648,7 @@ test('high-thinking output throughput (total_output_tokens) + live working decay
     art: 'art:7',
   });
 
-  // 3) Full render with effort, token count, cache hit %, mode, artifact count
+  // 3) Full render with effort, token count, cache hit %, mode, artifact count, and opt-in tok/s
   const stateDir = path.join(tmpHome, '.config', 'agline');
   const now = Date.now();
   fs.writeFileSync(
@@ -612,49 +661,55 @@ test('high-thinking output throughput (total_output_tokens) + live working decay
     })
   );
   const full149 = stripAnsi(
-    render({
-      ...fixedPayloadBoth(160),
-      session_id: 'sess-149',
-      agent_state: 'working',
-      model: { id: 'Gemini 4 Argon (High)', display_name: 'Gemini 4 Argon (High)', effort: 'high' },
-      cycle_mode: 'accept-edits',
-      artifact_count: 5,
-      context_window: {
-        total_input_tokens: 82500,
-        total_output_tokens: 145000,
-        context_window_size: 1048576,
-        used_percentage: 7.87,
-        current_usage: {
-          input_tokens: 2500,
-          output_tokens: 5000,
-          cache_creation_input_tokens: 0,
-          cache_read_input_tokens: 80000,
+    render(
+      {
+        ...fixedPayloadBoth(160),
+        session_id: 'sess-149',
+        agent_state: 'working',
+        model: { id: 'Gemini 4 Argon (High)', display_name: 'Gemini 4 Argon (High)', effort: 'high' },
+        cycle_mode: 'accept-edits',
+        artifact_count: 5,
+        context_window: {
+          total_input_tokens: 82500,
+          total_output_tokens: 145000,
+          context_window_size: 1048576,
+          used_percentage: 7.87,
+          current_usage: {
+            input_tokens: 2500,
+            output_tokens: 5000,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 80000,
+          },
         },
       },
-    })
+      { cfg: { showBurnRate: true } }
+    )
   );
   assert.ok(full149.includes('Gemini 4 Argon · H │'), `effort inline:\n${full149}`);
   assert.ok(full149.includes('auto-edit'), `mode inline:\n${full149}`);
   assert.ok(full149.includes('art:5'), `artifact count:\n${full149}`);
   assert.ok(full149.includes('83k · ⚡97%'), `context tokens + cache hit %:\n${full149}`);
-  assert.ok(full149.includes('1.0k/s'), `output throughput 5000 tok / 5s = 1.0k/s:\n${full149}`);
+  assert.ok(full149.includes('1.0k tok/s'), `output throughput 5000 tok / 5s = 1.0k tok/s:\n${full149}`);
 
-  // 4) Active folding priority: when agent_state === 'working' at tight width (96),
-  //    secondary quota (3p) folds BEFORE live /s burn rate!
+  // 4) Active folding priority: when agent_state === 'working' and showBurnRate is enabled
+  //    at tight width (96), secondary quota (3p) folds BEFORE opt-in tok/s!
   const active96 = stripAnsi(
-    render({
-      ...fixedPayloadBoth(96),
-      session_id: 'sess-149',
-      agent_state: 'working',
-      context_window: {
-        total_input_tokens: 82500,
-        total_output_tokens: 145000,
-        context_window_size: 1048576,
-        used_percentage: 7.87,
+    render(
+      {
+        ...fixedPayloadBoth(96),
+        session_id: 'sess-149',
+        agent_state: 'working',
+        context_window: {
+          total_input_tokens: 82500,
+          total_output_tokens: 145000,
+          context_window_size: 1048576,
+          used_percentage: 7.87,
+        },
       },
-    })
+      { cfg: { showBurnRate: true } }
+    )
   );
-  assert.ok(active96.includes('/s'), `active working state keeps /s at width 96:\n${active96}`);
+  assert.ok(active96.includes('tok/s'), `active working state keeps opt-in tok/s at width 96:\n${active96}`);
   assert.ok(!active96.includes('3p '), `secondary quota folded first while working:\n${active96}`);
 });
 
@@ -1283,19 +1338,33 @@ test('vlen and truncateAnsi accurately measure CJK, fullwidth, and combining cha
   assert.equal(vlen(cut), 7);
 });
 
-test('bar styles (blocks, smooth, dots) maintain exact cell width across 0..100%', () => {
+test('bar styles (line, blocks, smooth, dots) and renderBar seamless smooth track maintain exact width with zero mid-bar gap', () => {
   for (const style of BAR_STYLES) {
     for (const pct of [0, 1, 7, 13, 42, 48, 89, 99, 100, 137]) {
       const b = bar(pct, 10, style);
       assert.equal(vlen(b.filled) + vlen(b.empty), 10, `style=${style} pct=${pct}`);
     }
   }
+  assert.equal(bar(48, 10, 'line').filled, '━━━━━');
+  assert.equal(bar(48, 10, 'line').empty, '─────');
   assert.equal(bar(48, 10, 'smooth').filled, '████▊');
   assert.equal(bar(48, 10, 'smooth').empty, '░░░░░');
   assert.equal(bar(100, 10, 'smooth').filled, '██████████');
   assert.equal(bar(0, 10, 'smooth').empty, '░░░░░░░░░░');
   assert.equal(bar(50, 6, 'dots').filled, '●●●');
   assert.equal(bar(50, 6, 'dots').empty, '○○○');
+
+  // renderBar('smooth') on themes with known polarity uses background rail on partial + empty (no black gap)
+  const tokyoTh = resolveTheme('tokyo', { forceTruecolor: true });
+  const tokyoSmooth = renderBar(43, 10, 'smooth', 'ok', tokyoTh);
+  assert.equal(vlen(tokyoSmooth), 10);
+  assert.ok(tokyoSmooth.includes('48;2;47;53;73m▎'), 'partial block carries matching track background');
+  assert.ok(!tokyoSmooth.includes('░'), 'no stippled ░ mismatch against partial block');
+
+  // renderBar('smooth') on auto/mono (unknown background polarity) uses integer █/░ (zero partial black gap)
+  const autoSmooth = stripAnsi(renderBar(43, 10, 'smooth', 'ok', resolveTheme('auto')));
+  assert.equal(autoSmooth, '████░░░░░░');
+  assert.equal(vlen(autoSmooth), 10);
 });
 
 test('theme engine: auto/light avoid 97 bright-white; tokyo uses truecolor when supported and falls back otherwise', () => {
@@ -1328,25 +1397,41 @@ test('per-session burn files isolate concurrent sessions without touching shared
   fs.rmSync(fileB, { force: true });
   const now = Date.now();
   fs.mkdirSync(path.dirname(fileA), { recursive: true });
-  fs.writeFileSync(fileA, JSON.stringify({ samples: [{ t: now - 4000, used: 50000 }] }));
-  fs.writeFileSync(fileB, JSON.stringify({ samples: [{ t: now - 4000, used: 200000 }] }));
+  fs.writeFileSync(fileA, JSON.stringify({ samples: [{ t: now - 4000, used: 50000, out: 10000 }] }));
+  fs.writeFileSync(fileB, JSON.stringify({ samples: [{ t: now - 4000, used: 200000, out: 40000 }] }));
 
   const outA = stripAnsi(
-    render({
-      ...fixedPayload(160),
-      session_id: sidA,
-      context_window: { total_input_tokens: 52000, context_window_size: 1000000, used_percentage: 5.2 },
-    })
+    render(
+      {
+        ...fixedPayload(160),
+        session_id: sidA,
+        context_window: {
+          total_input_tokens: 52000,
+          total_output_tokens: 12000,
+          context_window_size: 1000000,
+          used_percentage: 5.2,
+        },
+      },
+      { cfg: { showBurnRate: true } }
+    )
   );
   const outB = stripAnsi(
-    render({
-      ...fixedPayload(160),
-      session_id: sidB,
-      context_window: { total_input_tokens: 204000, context_window_size: 1000000, used_percentage: 20.4 },
-    })
+    render(
+      {
+        ...fixedPayload(160),
+        session_id: sidB,
+        context_window: {
+          total_input_tokens: 204000,
+          total_output_tokens: 44000,
+          context_window_size: 1000000,
+          used_percentage: 20.4,
+        },
+      },
+      { cfg: { showBurnRate: true } }
+    )
   );
-  assert.ok(outA.includes('500/s'), `session A isolated:\n${outA}`);
-  assert.ok(outB.includes('1.0k/s'), `session B isolated:\n${outB}`);
+  assert.ok(outA.includes('500 tok/s'), `session A isolated:\n${outA}`);
+  assert.ok(outB.includes('1.0k tok/s'), `session B isolated:\n${outB}`);
   assert.equal(JSON.parse(fs.readFileSync(fileA, 'utf8')).samples.at(-1).used, 52000);
   assert.equal(JSON.parse(fs.readFileSync(fileB, 'utf8')).samples.at(-1).used, 204000);
 });
@@ -1432,7 +1517,8 @@ test('CLI subcommands: preview, theme, config, and install live preview work end
 
   const p = runCli(home, ['preview', '--width', '140']);
   assert.equal(p.status, 0, p.stderr);
-  assert.ok(p.stdout.includes('agline 0.5.1 preview'), p.stdout);
+  assert.ok(p.stdout.includes('agline 0.5.2 preview'), p.stdout);
+  assert.ok(p.stdout.includes('━━━━━─────'), p.stdout);
   assert.ok(p.stdout.includes('247k/512k'), p.stdout);
   assert.ok(p.stdout.includes('auto-compact'), p.stdout);
   assert.ok(p.stdout.includes('●2'), p.stdout);
@@ -1458,5 +1544,6 @@ test('CLI subcommands: preview, theme, config, and install live preview work end
   const cfgReset = runCli(home, ['config', 'reset']);
   assert.equal(cfgReset.status, 0, cfgReset.stderr);
   assert.equal(runCli(home, ['config', 'theme']).stdout.trim(), '"auto"');
-  assert.equal(runCli(home, ['config', 'barStyle']).stdout.trim(), '"smooth"');
+  assert.equal(runCli(home, ['config', 'barStyle']).stdout.trim(), '"line"');
+  assert.equal(runCli(home, ['config', 'showBurnRate']).stdout.trim(), 'false');
 });

@@ -12,23 +12,23 @@ Inspired by agy-hud (MIT) by AllenMuu — built for Antigravity CLI `1.4.3`–`1
 ## What it shows
 
 ```
-◐ Gemini Neon · XH │ veyra main* auto-edit │ ████▉░░░░░ 48% 247k/512k · ⚡94% · ~18m · 1.2k/s │ 5h 89%(3h48m) · Wk 87%(6d6h) │ 3p 100%/15%
+◐ Gemini Neon · XH │ veyra main* auto-edit │ ━━━━━───── 48% 247k/512k · ⚡94% · ~18m │ 5h 89%(3h48m) · Wk 87%(6d6h) │ 3p 100%/15%
 ```
 
-Designed around **4 clean visual zones** (~135 cols full-width, fitting standard 140-col split panes without folding) and a **single hero progress bar** for Context:
+Designed around **4 clean visual zones** (~127 cols full-width, fitting standard 130–140 col split panes without folding) and a **single hero progress bar** for Context:
 
 - **Identity**: activity glyph (`◐ ◓ ◑ ◒` working, `!` confirming, `×` error) + model name + subtle effort accent (`· XH` / `H` / `M` / `L` / `MAX` / `MIN`, deduplicating trailing `(XHigh)` / `(High)` / `(Extra)` while keeping variants like `Orchestrator (Neon)`)
 - **Workspace & VCS**: bold workspace name + branch (`main*`, `⇅` when diverged from `origin`, `jj:`/`hg:` prefix for non-git VCS via `payload.vcs`). Prefers `vcs.dirty` from `agy` when present, falling back to pure filesystem `.git` reads (walking up from cwd and `workspace.project_dir`, resolving linked worktrees via `commondir`)
 - **Mode & runtime signals**: `auto-edit` / `auto` / `plan`, `sbx` when sandboxed, Vim mode (`NOR`/`INS`/`VIS`/`V-L`), `art:5`, live counters (`sub:N`, `bg:N`, `q:N`), `confirm` when waiting on approval, and cross-session `needs_you` (`●N`)
-- **Context (the single hero bar)**: 8-step `smooth` bar by default (`████▉░░░░░`, or `blocks` `▰▱` / `dots` `●○`) + bold percentage + unified telemetry (`247k/512k · ⚡94% · ~18m · 1.2k/s`):
+- **Context (the single hero bar)**: Box-Drawing `line` rail by default (`━━━━━─────`, unified with `│`, zero mid-bar gaps, universal font support — or `blocks` `▰▱` / `smooth` seamless 8-step track / `dots` `●○`) + bold percentage + unified telemetry (`247k/512k · ⚡94% · ~18m`):
   - Infers the active auto-compaction ceiling on `agy >= 1.5.30` (`512k` or `AGY_CLI_AUTO_COMPACT_OVERRIDE`), aligning `~ETA` to compaction and showing calm inline `auto-compact` (`85%–99%`) / `compacting` (`>= 100%`) cues
-  - Live `tok/s` burst throughput from lock-free per-session files (`~/.config/agline/sessions/<session_id>.json`), decaying smoothly while working
+  - Rolling 10-minute `~ETA` from lock-free per-session files (`~/.config/agline/sessions/<session_id>.json`), plus opt-in step-average output throughput (`showBurnRate: true` → `46 tok/s`, strictly measuring `total_output_tokens` without file-read spikes or artificial decay)
   - Cache-hit percent (`⚡94%`, highlighted yellow when `<40%`)
 - **Quota**: color-coded percentages with parenthesized reset countdowns (`5h 89%(3h48m) · Wk 87%(6d6h)` — zero countdown ambiguity, skipping `disabled` buckets, supporting `remaining_amount`). First-party Gemini / Orchestrator models lead with `gemini`; third-party models lead with `3p`. The secondary family compacts to `3p 100%/15%` (or `G 89%/87%`) so low bottlenecks jump out in bold red without noisy micro-bars
 - **Themes & legibility**: `auto` (default, crisp on both dark and light terminals), `dark`, `light`, `tokyo` (Tokyo Night truecolor with automatic ANSI fallback), and `mono`. Full CJK/fullwidth/emoji width measurement so non-ASCII workspaces never wrap. Respects `NO_COLOR`
-- **Optional**: opt-in session spend (`showCost: true` → `$0.42`) and external session health badges (`showHealth: true`, reading `AGLINE_HEALTH_FILE`, `~/.config/agline/health.json`, or `~/.config/agy-guardian/health.json` if present)
+- **Optional**: opt-in session spend (`showCost: true` → `$0.42`), opt-in step output throughput (`showBurnRate: true` → `tok/s`), and external session health badges (`showHealth: true`, reading `AGLINE_HEALTH_FILE`, `~/.config/agline/health.json`, or `~/.config/agy-guardian/health.json` if present)
 
-Segments fold progressively to fit any terminal width (down to 80 cols while keeping both `5h` and `Wk` countdowns): secondary quota folds before primary details, badges fold before context token counts, live `/s` stays ahead of secondary quota while working, and then `~ETA` → `Wk` → countdowns → `…` truncation.
+Segments fold progressively to fit any terminal width (down to 80 cols while keeping both `5h` and `Wk` countdowns): secondary quota folds before primary details, badges fold before context token counts, then opt-in `tok/s` → `~ETA` → `Wk` → countdowns → `…` truncation.
 
 ## Why agline (vs built-in `usageIndicators`)
 
@@ -38,10 +38,10 @@ Segments fold progressively to fit any terminal width (down to 80 cols while kee
 | --- | --- | --- |
 | Auto-compact ceiling visibility | Percentage only (`ctx 48%`) | Percentage + exact ratio (`247k/512k`) + `auto-compact` / `compacting` |
 | Prompt cache hit rate | — | Live `⚡94%` (flags cache collapse `<40%`) |
-| Live throughput & time to compact | — | Real-time `tok/s` + ceiling-aligned `ETA` |
+| Compaction ETA & output throughput | — | Ceiling-aligned `~ETA` (+ opt-in `tok/s` output average) |
 | Dual quota visibility | Active model family only | Primary `5h`/`Wk` + secondary `3p`/`G` family side-by-side |
-| Themes & high-resolution bars | Built-in | 5 themes (`auto`/`dark`/`light`/`tokyo`/`mono`) + 8-step `smooth` bars |
-| Multi-session & runtime glance | Split across panels | Git branch/dirty/`[⇅]`, `[sbx]`, `sub:N`, `bg:N`, `confirm`, `●N` |
+| Themes & bar styles | Built-in | 5 themes (`auto`/`dark`/`light`/`tokyo`/`mono`) + `line` / `blocks` / `smooth` / `dots` |
+| Multi-session & runtime glance | Split across panels | Git branch/dirty/`⇅`, `sbx`, `sub:N`, `bg:N`, `confirm`, `●N` |
 
 ## Install
 
@@ -138,14 +138,14 @@ Windows (win32) is supported on a best-effort basis — it is implemented and un
 ```json
 {
   "theme": "auto",
-  "barStyle": "smooth",
+  "barStyle": "line",
   "barWidth": 10,
   "maxWidth": null,
   "contextWarning": 70,
   "contextCritical": 85,
   "burnWindowMs": 2500,
   "showEta": true,
-  "showBurnRate": true,
+  "showBurnRate": false,
   "showQuota": true,
   "showSecondaryQuota": true,
   "showGit": true,
@@ -159,12 +159,12 @@ Windows (win32) is supported on a best-effort basis — it is implemented and un
 ```
 
 - `theme` — color palette: `auto` (adaptive light + dark ANSI), `dark`, `light`, `tokyo` (Tokyo Night truecolor with ANSI fallback), `mono`
-- `barStyle` — Context hero bar glyphs: `smooth` (default, 8-step `▏▎▍▌▋▊▉█` / `░`), `blocks` (`▰▱`), `dots` (`●○`)
+- `barStyle` — Context hero bar glyphs: `line` (default, Box Drawing `━`/`─`), `blocks` (`▰▱`), `smooth` (8-step seamless track on `dark`/`light`/`tokyo`, integer `█`/`░` on `auto`/`mono`), `dots` (`●○`)
 - `barWidth` — cells in the Context progress bar
 - `maxWidth` — hard cap for the rendered line; `null` uses `terminal_width` from the payload (fallback 80), minus 2, floor 40
 - `contextWarning` / `contextCritical` — percent thresholds for yellow / red (and inline `auto-compact` / `⚠️ /compact` cues)
-- `burnWindowMs` — burst window in milliseconds for the live `/s` throughput measurement (`0..120000`)
-- `showEta` / `showBurnRate` / `showQuota` / `showGit` / `showEffort` / `showContextTokens` / `showMode` / `showTasks` / `showCost` / `showHealth` — segment toggles
+- `burnWindowMs` — burst window in milliseconds for opt-in `tok/s` step-average output throughput (`0..120000`)
+- `showEta` / `showBurnRate` (default `false`) / `showQuota` / `showGit` / `showEffort` / `showContextTokens` / `showMode` / `showTasks` / `showCost` (default `false`) / `showHealth` — segment toggles
 - `showSecondaryQuota` — also show the *other* quota family in compact ratio form (`3p 100%/15%` while on Gemini, `G 89%/87%` while on a third-party model)
 
 ## Files
